@@ -3788,16 +3788,94 @@ impl SuperGitApp {
         menu
     }
 
-    /// The diff beside a file list (Changes, the selected commit or pull
-    /// request): a toolbar with the layout and difftastic toggles above the
-    /// diff itself.
-    fn render_review_diff(&self, list: FileList, cx: &mut Context<Self>) -> AnyElement {
+    /// Changes beside their file list (Changes, the selected commit or pull
+    /// request): the diff's bar across both (the list's toggle first, so it
+    /// stays put), then the list beside the diff while it shows. `files`
+    /// lists them, asked only then; `width` is the area's.
+    fn render_review_changes(
+        &self,
+        list: FileList,
+        width: f32,
+        cx: &mut Context<Self>,
+        files: impl FnOnce(&Self, &mut Context<Self>) -> Vec<FileChange>,
+    ) -> AnyElement {
+        let body = if self.files_open(list) {
+            let files = files(self, cx);
+            let theme = cx.theme().clone();
+            let view = self.repository_view();
+            let (id, layout, panel, size) = match list {
+                FileList::Changes => (
+                    "changes-layout",
+                    &self.changes_layout,
+                    LayoutPanel::Changes,
+                    view.changes_width,
+                ),
+                FileList::Commit => (
+                    "commit-files-layout",
+                    &self.commit_files_layout,
+                    LayoutPanel::CommitFiles,
+                    view.commit_files_width,
+                ),
+                FileList::Pull => (
+                    "pr-files-layout",
+                    &self.pulls.files_layout,
+                    LayoutPanel::CommitFiles,
+                    view.commit_files_width,
+                ),
+            };
+            let list_max = (width - 180.).clamp(140., 600.);
+            h_resizable(id)
+                .with_state(layout)
+                .on_resize(
+                    cx.listener(move |this, state, _, cx| this.remember_layout(panel, state, cx)),
+                )
+                .child(
+                    resizable_panel()
+                        .size(px(size.min(list_max)))
+                        .size_range(px(140.)..px(list_max))
+                        .fixed()
+                        .child(self.render_file_list(list, &files, &theme, cx)),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(180.)..Pixels::MAX)
+                        .child(elastic(self.render_diff_body(list, cx))),
+                )
+                .into_any_element()
+        } else {
+            self.render_diff_body(list, cx)
+        };
         v_flex()
             .size_full()
             .min_w_0()
             .child(self.render_diff_toolbar(list, cx))
-            .child(self.render_diff_body(list, cx))
+            .child(v_flex().flex_1().min_h_0().child(body))
             .into_any_element()
+    }
+
+    /// Whether `list`'s files show beside its diff.
+    fn files_open(&self, list: FileList) -> bool {
+        let view = self.repository_view();
+        match list {
+            FileList::Changes => view.changes_files_open,
+            FileList::Commit => view.commit_files_open,
+            FileList::Pull => view.pull_files_open,
+        }
+    }
+
+    /// Shows or hides `list`'s files beside its diff.
+    fn toggle_files(&mut self, list: FileList, cx: &mut Context<Self>) {
+        let Some(view) = self.repository_view_mut() else {
+            return;
+        };
+        let open = match list {
+            FileList::Changes => &mut view.changes_files_open,
+            FileList::Commit => &mut view.commit_files_open,
+            FileList::Pull => &mut view.pull_files_open,
+        };
+        *open = !*open;
+        self.queue_persist(cx);
+        cx.notify();
     }
 
     /// The diff itself (difftastic's when it is on), under its bar.
@@ -3859,7 +3937,8 @@ impl SuperGitApp {
             .into_any_element()
     }
 
-    /// Unified/Split and the difftastic switch (also in Settings).
+    /// The file list's toggle, Unified/Split and the difftastic switch
+    /// (also in Settings).
     fn render_diff_toolbar(&self, list: FileList, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let key = list as usize;
@@ -3896,25 +3975,27 @@ impl SuperGitApp {
                 "Structural diff by difftastic {version}: only changed syntax is highlighted, reformatting is ignored"
             ),
         };
-        let files_toggle = (list == FileList::Commit).then(|| {
-            let open = self.repository_view().commit_files_open;
-            Button::new("commit-files-toggle")
-                .icon(IconName::PanelLeft)
-                .xsmall()
-                .ghost()
-                .selected(open)
-                .tooltip(if open {
-                    "Hide the file list: the diff takes the width"
-                } else {
-                    "Show the commit's files beside its diff"
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_commit_files(cx)))
-        });
+        let open = self.files_open(list);
+        let files_toggle = Button::new(("diff-files-toggle", key))
+            .icon(IconName::PanelLeft)
+            .xsmall()
+            .ghost()
+            .selected(open)
+            .tooltip(if open {
+                "Hide the file list: the diff takes the width"
+            } else {
+                match list {
+                    FileList::Changes => "Show the changed files beside the diff",
+                    FileList::Commit => "Show the commit's files beside its diff",
+                    FileList::Pull => "Show the pull request's files beside its diff",
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_files(list, cx)));
         toolbar(theme)
             .w_full()
             .min_w_0()
             .gap_1()
-            .children(files_toggle)
+            .child(files_toggle)
             .children(layouts)
             .children(
                 (list == FileList::Pull)
@@ -4401,27 +4482,7 @@ impl SuperGitApp {
                 )
                 .into_any_element();
         }
-        let content = h_resizable("changes-layout")
-            .with_state(&self.changes_layout)
-            .on_resize(cx.listener(|this, state, _, cx| {
-                this.remember_layout(LayoutPanel::Changes, state, cx)
-            }))
-            .child(
-                resizable_panel()
-                    .size(px(self
-                        .repository_view()
-                        .changes_width
-                        .min((width - 180.).clamp(140., 600.))))
-                    .size_range(px(140.)..px((width - 180.).clamp(140., 600.)))
-                    .fixed()
-                    .child(self.render_file_list(FileList::Changes, &files, theme, cx)),
-            )
-            .child(
-                resizable_panel()
-                    .size_range(px(180.)..Pixels::MAX)
-                    .child(elastic(self.render_review_diff(FileList::Changes, cx))),
-            )
-            .into_any_element();
+        let content = self.render_review_changes(FileList::Changes, width, cx, |_, _| files);
         v_flex()
             .size_full()
             .relative()

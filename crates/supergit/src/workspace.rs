@@ -129,6 +129,10 @@ pub struct RepositoryView {
     /// A commit's file list shows beside its diff (History); hidden, the
     /// diff takes the width.
     pub commit_files_open: bool,
+    /// The Changes tab's file list shows beside its diff.
+    pub changes_files_open: bool,
+    /// A pull request's file list shows beside its diff (its Files tab).
+    pub pull_files_open: bool,
     /// What the History tab lists: every branch, or this one.
     pub history_scope: crate::model::history::HistoryScope,
     /// The review panel shows right of the conversation (the right rail's
@@ -188,6 +192,8 @@ impl Default for RepositoryView {
             terminal_height: 280.,
             changes_tree: false,
             commit_files_open: false,
+            changes_files_open: true,
+            pull_files_open: true,
             history_scope: Default::default(),
             review_open: false,
             review_tab: ReviewTab::History,

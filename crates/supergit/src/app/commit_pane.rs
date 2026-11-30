@@ -217,56 +217,17 @@ impl SuperGitApp {
             .into_any_element()
     }
 
-    /// A commit's changes: the diff's bar across them (the file list's
-    /// toggle first), then the file list beside the diff when it shows.
+    /// A commit's changes: the diff's bar across them, then the file list
+    /// beside the diff when it shows.
     fn render_commit_changes(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let body = if self.repository_view().commit_files_open {
-            let theme = cx.theme().clone();
-            let files: Vec<FileChange> = self
-                .commit_diff
+        self.render_review_changes(FileList::Commit, width, cx, |this, cx| {
+            this.commit_diff
                 .read(cx)
                 .files()
                 .iter()
                 .map(commit_file)
-                .collect();
-            let list_max = (width - 180.).clamp(140., 600.);
-            h_resizable("commit-files-layout")
-                .with_state(&self.commit_files_layout)
-                .on_resize(cx.listener(|this, state, _, cx| {
-                    this.remember_layout(LayoutPanel::CommitFiles, state, cx)
-                }))
-                .child(
-                    resizable_panel()
-                        .size(px(self.repository_view().commit_files_width.min(list_max)))
-                        .size_range(px(140.)..px(list_max))
-                        .fixed()
-                        .child(self.render_file_list(FileList::Commit, &files, &theme, cx)),
-                )
-                .child(
-                    resizable_panel()
-                        .size_range(px(180.)..Pixels::MAX)
-                        .child(elastic(self.render_diff_body(FileList::Commit, cx))),
-                )
-                .into_any_element()
-        } else {
-            self.render_diff_body(FileList::Commit, cx)
-        };
-        v_flex()
-            .size_full()
-            .min_w_0()
-            .child(self.render_diff_toolbar(FileList::Commit, cx))
-            .child(v_flex().flex_1().min_h_0().child(body))
-            .into_any_element()
-    }
-
-    /// Shows or hides the commit's file list beside its diff.
-    pub(super) fn toggle_commit_files(&mut self, cx: &mut Context<Self>) {
-        let Some(view) = self.repository_view_mut() else {
-            return;
-        };
-        view.commit_files_open = !view.commit_files_open;
-        self.queue_persist(cx);
-        cx.notify();
+                .collect()
+        })
     }
 
     /// Back to the commit tree alone: no commit selected.
