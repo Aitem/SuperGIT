@@ -13,10 +13,16 @@ use crate::model;
 pub fn run(repo: &Repo) -> Result<()> {
     let index = Arc::new(Mutex::new(crate::model::AgentSessions::default()));
     let worktrees = model::load_worktrees(repo, &index)?;
-    let prs = if sg_github::gh_available() {
-        sg_github::list_prs(&repo.root, 100, 20).map_err(|e| e.to_string())
+    let (prs, issues) = if sg_github::gh_available() {
+        sg_git::parallel::join(
+            || sg_github::list_prs(&repo.root, 100, 20).map_err(|e| e.to_string()),
+            || sg_github::list_issues(&repo.root, 100, 20).map_err(|e| e.to_string()),
+        )
     } else {
-        Err("gh not installed".into())
+        (
+            Err("gh not installed".into()),
+            Err("gh not installed".into()),
+        )
     };
 
     println!("repo: {} ({})", repo.name(), repo.root.display());
@@ -93,6 +99,28 @@ pub fn run(repo: &Repo) -> Result<()> {
             }
         }
         Err(e) => println!("\npull requests: unavailable ({e})"),
+    }
+    match issues {
+        Ok(issues) => {
+            println!("\nissues ({}):", issues.len());
+            for issue in issues.iter().take(20) {
+                let labels: Vec<&str> = issue.labels.iter().map(|l| l.name.as_str()).collect();
+                println!(
+                    "  #{:<5} {:11} {:<50} @{}  💬{}{}",
+                    issue.number,
+                    issue.state.label(),
+                    truncate(&issue.title, 50),
+                    issue.author,
+                    issue.comments,
+                    if labels.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  [{}]", labels.join(", "))
+                    }
+                );
+            }
+        }
+        Err(e) => println!("\nissues: unavailable ({e})"),
     }
     Ok(())
 }

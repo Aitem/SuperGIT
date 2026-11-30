@@ -112,6 +112,36 @@ impl SuperGitApp {
         }
     }
 
+    /// "Start worktree" on an issue in the Issues tab: the dialog in its
+    /// issue mode with the issue already read, the branch named after it.
+    /// Until the base has loaded the dialog stays on a plain branch and
+    /// says so.
+    pub(super) fn open_issue_worktree(
+        &mut self,
+        issue: Issue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.worktree_dialog.is_some() {
+            return;
+        }
+        let Some(root) = self.repo.as_ref().map(|repo| repo.root.clone()) else {
+            return;
+        };
+        self.open_new_worktree(root, window, cx);
+        self.worktree_dialog_from_issue(window, cx);
+        let Some(dialog) = &mut self.worktree_dialog else {
+            return;
+        };
+        if !matches!(dialog.source, Source::Issue { .. }) {
+            return;
+        }
+        let input = dialog.input.clone();
+        let branch = issue_branch(&issue);
+        dialog.issue = Some(issue);
+        input.update(cx, |state, cx| state.set_value(branch, window, cx));
+    }
+
     pub(super) fn open_commit_worktree(
         &mut self,
         sha: &str,
@@ -353,6 +383,11 @@ impl SuperGitApp {
                             this.select_worktree(path.clone(), cx);
                             if let Some(number) = pull_number {
                                 this.set_pr_link(path.clone(), number, true, cx);
+                            }
+                            // The branch may not name it: the Issues tab
+                            // still shows it as this worktree's.
+                            if let Some(issue) = &issue {
+                                this.set_issue_link(path.clone(), issue.number, true, true, cx);
                             }
                             if this.selected.as_ref() == Some(&path)
                                 && let Some(issue) = &issue

@@ -1,6 +1,7 @@
 //! The Pull requests tab: the selected worktree's pull requests (or every
-//! one), searchable, beside one PR's description, conversation, review
-//! threads, checks and merge box. Merging always asks first.
+//! one), searchable; a click opens one in the list's place (`drill`): its
+//! description, conversation, review threads, checks and merge box.
+//! Merging always asks first.
 //!
 //! A PR belongs to a worktree when its head is the worktree's branch (or
 //! the branch it pushes to) in the same repository, or when it was linked
@@ -106,12 +107,15 @@ struct MergeDialog {
 
 pub(super) struct Pulls {
     search: Entity<InputState>,
-    layout: Entity<ResizableState>,
     /// Worktrees whose tab shows every PR (`true`) or only their own, as
     /// chosen by hand. Unchosen: their own, or all when they have none.
     show_all: HashMap<PathBuf, bool>,
-    /// The PR each worktree shows.
+    /// The PR each worktree opened last: highlighted in its list.
     selected: HashMap<PathBuf, u64>,
+    /// The PR each worktree shows in place of its list.
+    opened: HashMap<PathBuf, u64>,
+    /// The list keeps its place while a PR is open.
+    list_scroll: ScrollHandle,
     /// PRs fetched for a worktree: every one from its branches, plus links.
     worktree: HashMap<PathBuf, Fetched>,
     worktree_task: Option<(PathBuf, Task<()>)>,
@@ -194,9 +198,10 @@ impl Pulls {
         });
         Self {
             search,
-            layout: cx.new(|_| ResizableState::default()),
             show_all: HashMap::new(),
             selected: HashMap::new(),
+            opened: HashMap::new(),
+            list_scroll: ScrollHandle::new(),
             worktree: HashMap::new(),
             worktree_task: None,
             search_results: None,
@@ -254,9 +259,9 @@ impl Pulls {
     /// Another repository: PR numbers mean other PRs now. A running merge
     /// keeps going and still reports its result.
     pub(super) fn reset(&mut self, cx: &mut App) {
-        self.layout = cx.new(|_| ResizableState::default());
         self.show_all.clear();
         self.selected.clear();
+        self.opened.clear();
         self.worktree.clear();
         self.worktree_task = None;
         self.search_results = None;
@@ -324,11 +329,11 @@ fn pr_matches(pr: &PullRequest, query: &str) -> bool {
 }
 
 /// Worth asking GitHub about: a number, or at least two characters.
-fn searchable(query: &str) -> bool {
+pub(super) fn searchable(query: &str) -> bool {
     pr_number_query(query).is_some() || query.trim().chars().count() >= 2
 }
 
-fn pr_number_query(query: &str) -> Option<u64> {
+pub(super) fn pr_number_query(query: &str) -> Option<u64> {
     let digits = query.trim().trim_start_matches('#');
     if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -352,7 +357,7 @@ fn sort_prs(prs: &mut [PullRequest]) {
 }
 
 /// `2h ago`, `just now`, or nothing.
-fn ago(time: Option<SystemTime>) -> String {
+pub(super) fn ago(time: Option<SystemTime>) -> String {
     match time.map(time_ago) {
         Some(ago) if ago == "now" => "just now".into(),
         Some(ago) if !ago.is_empty() => format!("{ago} ago"),
@@ -361,7 +366,7 @@ fn ago(time: Option<SystemTime>) -> String {
 }
 
 /// GitHub bodies carry template comments (`<!-- … -->`) the page hides.
-fn visible_markdown(body: &str) -> String {
+pub(super) fn visible_markdown(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
     let mut rest = body;
     while let Some(start) = rest.find("<!--") {
@@ -615,13 +620,34 @@ impl SuperGitApp {
         prs
     }
 
-    fn selected_pr_number(&self, path: &Path, visible: &[PullRequest]) -> Option<u64> {
-        self.pulls
-            .selected
-            .get(path)
-            .copied()
-            .filter(|n| visible.iter().any(|pr| pr.number == *n))
-            .or_else(|| visible.first().map(|pr| pr.number))
+    /// The PR the worktree shows in place of its list.
+    fn opened_pr(&self, path: &Path) -> Option<u64> {
+        self.pulls.opened.get(path).copied()
+    }
+
+    /// `number` as a list knows it (the opened PR need not be in the one
+    /// shown: another scope, a search, a link from an issue): the
+    /// repository's, the worktree's or the search's.
+    fn listed_pr(&self, info: &WorktreeInfo, number: u64) -> Option<PullRequest> {
+        let fetched = self
+            .pulls
+            .worktree
+            .get(info.path())
+            .and_then(|f| f.prs.value())
+            .into_iter()
+            .flatten();
+        let searched = self
+            .pulls
+            .search_results
+            .iter()
+            .filter_map(|(_, results)| results.value())
+            .flatten();
+        self.prs
+            .iter()
+            .chain(fetched)
+            .chain(searched)
+            .find(|pr| pr.number == number)
+            .cloned()
     }
 
     // ---- loading -------------------------------------------------------------
@@ -669,16 +695,17 @@ impl SuperGitApp {
             self.run_pr_search(cx);
         }
 
-        let visible = self.visible_prs(&info, cx);
-        let selected = self.selected_pr_number(&path, &visible);
-        if self.pulls.shown != selected {
-            self.pulls.shown = selected;
+        let opened = self.opened_pr(&path);
+        if self.pulls.shown != opened {
+            self.pulls.shown = opened;
             self.pulls.close_check_inspection();
             self.pulls.details_scroll.set_offset(point(px(0.), px(0.)));
         }
-        if let Some(number) = selected {
-            let listed = visible.iter().find(|pr| pr.number == number);
-            let open = listed.is_some_and(PullRequest::is_open);
+        if let Some(number) = opened {
+            let listed = self.listed_pr(&info, number);
+            let listed = listed.as_ref();
+            // Unknown yet (opened from elsewhere): as fresh as an open one.
+            let open = listed.is_none_or(PullRequest::is_open);
             self.ensure_pr_details(root.clone(), number, open, cx);
             // The details carry the freshest head (a push changes the diff)
             // and the base commit the diff starts from. Until they arrive,
@@ -1299,8 +1326,28 @@ impl SuperGitApp {
 
     // ---- actions ---------------------------------------------------------------
 
-    fn select_pr(&mut self, path: PathBuf, number: u64, cx: &mut Context<Self>) {
-        self.pulls.selected.insert(path, number);
+    /// Show `number` in place of the worktree's list.
+    pub(super) fn open_pr(&mut self, path: PathBuf, number: u64, cx: &mut Context<Self>) {
+        self.pulls.selected.insert(path.clone(), number);
+        self.pulls.opened.insert(path, number);
+        cx.notify();
+    }
+
+    /// Back to the selected worktree's list, the PR shown last in view.
+    pub(super) fn close_pr(&mut self, cx: &mut Context<Self>) {
+        let Some(info) = self.selected_info().cloned() else {
+            return;
+        };
+        let Some(number) = self.pulls.opened.remove(info.path()) else {
+            return;
+        };
+        if let Some(ix) = self
+            .visible_prs(&info, cx)
+            .iter()
+            .position(|pr| pr.number == number)
+        {
+            self.pulls.list_scroll.scroll_to_item(ix);
+        }
         cx.notify();
     }
 
@@ -1564,6 +1611,7 @@ impl SuperGitApp {
             let own = self.worktree_prs(info).iter().any(|pr| pr.number == number);
             self.pulls.show_all.insert(info.wt.path.clone(), !own);
             self.pulls.selected.insert(info.wt.path.clone(), number);
+            self.pulls.opened.insert(info.wt.path.clone(), number);
             if !own && !self.prs.iter().any(|pr| pr.number == number) {
                 // Not in the list: make the search fetch it.
                 if let Some(window) = cx.windows().first().copied() {
@@ -1612,62 +1660,51 @@ impl SuperGitApp {
 
     // ---- rendering -------------------------------------------------------------
 
+    /// The list, or the PR opened in its place (the whole panel's width).
     pub(super) fn render_pulls(
         &self,
         info: &WorktreeInfo,
         width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = cx.theme().clone();
+        if let Some(number) = self.opened_pr(info.path()) {
+            return self.render_pr_details(info, number, width, &theme, cx);
+        }
         if let Some(error) = &self.prs_error
             && !self.prs_loaded
         {
             return self.render_data_notice("Pull requests unavailable", Some(error), false, cx);
         }
-        let theme = cx.theme().clone();
         let visible = self.visible_prs(info, cx);
-        let selected = self.selected_pr_number(info.path(), &visible);
-        let list_max = (width - 320.).clamp(200., 640.);
-        let list_width = self
-            .pulls
-            .layout
-            .read(cx)
-            .sizes()
-            .first()
-            .map(|w| w.as_f32())
-            .unwrap_or(self.repository_view().pulls_width)
-            .min(list_max);
-        let list = self.render_pr_list(info, &visible, selected, &theme, cx);
-        let details = match selected.and_then(|n| visible.iter().find(|pr| pr.number == n)) {
-            Some(pr) => self.render_pr_details(info, pr, width - list_width, &theme, cx),
-            None => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(theme.muted_foreground)
-                .child("Select a pull request")
-                .into_any_element(),
-        };
-        h_resizable("pulls-layout")
-            .with_state(&self.pulls.layout)
-            .on_resize(
-                cx.listener(|this, state, _, cx| {
-                    this.remember_layout(LayoutPanel::Pulls, state, cx)
-                }),
-            )
-            .child(
-                resizable_panel()
-                    .size(px(self.repository_view().pulls_width.min(list_max)))
-                    .size_range(px(200.)..px(list_max))
-                    .fixed()
-                    .child(list),
-            )
-            .child(
-                resizable_panel()
-                    .size_range(px(320.)..Pixels::MAX)
-                    .child(elastic(details)),
-            )
-            .into_any_element()
+        let selected = self.pulls.selected.get(info.path()).copied();
+        self.render_pr_list(info, &visible, selected, &theme, cx)
+    }
+
+    /// The bar over an opened PR: back to the list, its neighbours there.
+    fn render_pr_bar(
+        &self,
+        info: &WorktreeInfo,
+        number: u64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let numbers: Vec<u64> = self
+            .visible_prs(info, cx)
+            .iter()
+            .map(|pr| pr.number)
+            .collect();
+        let path = info.wt.path.clone();
+        self.render_drill_bar(
+            super::drill::DrillBar {
+                id: "pr",
+                list: "Pull requests",
+                item: "pull request",
+                neighbors: super::drill::Neighbors::of(&numbers, number),
+            },
+            |this, cx| this.close_pr(cx),
+            move |this, number, cx| this.open_pr(path.clone(), number, cx),
+            cx,
+        )
     }
 
     fn render_pr_list(
@@ -1717,69 +1754,67 @@ impl SuperGitApp {
                 let path = path.clone();
                 pr_list_row(ix, pr, selected == Some(number), all, theme)
                     .on_click(
-                        cx.listener(move |this, _, _, cx| this.select_pr(path.clone(), number, cx)),
+                        cx.listener(move |this, _, _, cx| this.open_pr(path.clone(), number, cx)),
                     )
                     .into_any_element()
             })
             .collect();
         let own_path = path.clone();
         let all_path = path.clone();
-        let header = v_flex()
+        // The search over the list, as tall as the other panels' first bars
+        // (an opened PR's bar takes its place); the scope under it.
+        let search = toolbar(theme).child(
+            Input::new(&self.pulls.search)
+                .small()
+                .cleanable(true)
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .small()
+                        .text_color(theme.muted_foreground),
+                ),
+        );
+        let header = h_flex()
             .flex_none()
             .gap_1()
             .px_2()
             .py_1()
+            .items_center()
             .border_b_1()
             .border_color(theme.border)
             .child(
-                Input::new(&self.pulls.search)
-                    .small()
-                    .cleanable(true)
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .small()
-                            .text_color(theme.muted_foreground),
-                    ),
+                Button::new("prs-scope-own")
+                    .label(format!("This worktree · {own}"))
+                    .xsmall()
+                    .ghost()
+                    .selected(!all)
+                    .tooltip(format!(
+                        "Pull requests from {name}: its branch, and those linked by hand"
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_pr_scope(own_path.clone(), false, cx)
+                    })),
             )
-            .child(self.render_publish_button(info, cx))
             .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        Button::new("prs-scope-own")
-                            .label(format!("This worktree · {own}"))
-                            .xsmall()
-                            .ghost()
-                            .selected(!all)
-                            .tooltip(format!(
-                                "Pull requests from {name}: its branch, and those linked by hand"
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_pr_scope(own_path.clone(), false, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("prs-scope-all")
-                            .label(format!("All · {}", self.prs.len()))
-                            .xsmall()
-                            .ghost()
-                            .selected(all)
-                            .tooltip("Open and recently merged pull requests; searching also asks GitHub for older ones")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_pr_scope(all_path.clone(), true, cx)
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .when(searching, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Searching GitHub…"),
-                        )
-                    }),
-            );
+                Button::new("prs-scope-all")
+                    .label(format!("All · {}", self.prs.len()))
+                    .xsmall()
+                    .ghost()
+                    .selected(all)
+                    .tooltip("Open and recently merged pull requests; searching also asks GitHub for older ones")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_pr_scope(all_path.clone(), true, cx)
+                    })),
+            )
+            .child(div().flex_1())
+            .when(searching, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Searching GitHub…"),
+                )
+            })
+            .child(self.render_publish_button(info, cx));
         let empty = if !rows.is_empty() {
             None
         } else if !query.is_empty() {
@@ -1846,6 +1881,7 @@ impl SuperGitApp {
         v_flex()
             .size_full()
             .min_w_0()
+            .child(search)
             .child(header)
             .when_some(self.prs_error.clone(), |el, error| {
                 el.child(
@@ -1873,23 +1909,46 @@ impl SuperGitApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.pulls.list_scroll)
                     .children(empty)
                     .children(rows),
             )
             .into_any_element()
     }
 
+    /// An opened PR: the bar back to the list, its header, tabs and body.
     fn render_pr_details(
         &self,
         info: &WorktreeInfo,
-        listed: &PullRequest,
+        number: u64,
         width: f32,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let loaded = self.pulls.details.get(&listed.number);
+        let bar = self.render_pr_bar(info, number, cx);
+        let loaded = self.pulls.details.get(&number);
         let details = loaded.and_then(|l| l.details.value());
-        let pr = details.map_or(listed, |d| &d.pr);
+        let listed = self.listed_pr(info, number);
+        let Some(pr) = details.map(|d| &d.pr).or(listed.as_ref()) else {
+            // Opened from elsewhere and in no list: its details say it all.
+            let state = match loaded.and_then(|l| l.details.error()) {
+                Some(error) => {
+                    self.render_data_notice("Pull request unavailable", Some(error), false, cx)
+                }
+                None => div()
+                    .px_4()
+                    .py_3()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Loading pull request #{number}…"))
+                    .into_any_element(),
+            };
+            return v_flex()
+                .size_full()
+                .child(bar)
+                .child(state)
+                .into_any_element();
+        };
         let error = loaded.and_then(|l| l.details.error()).map(|error| {
             self.render_data_notice(
                 if details.is_some() {
@@ -1986,6 +2045,7 @@ impl SuperGitApp {
                 v_flex()
                     .absolute()
                     .inset_0()
+                    .child(bar)
                     .child(self.render_pr_header(info, pr, details, theme, cx))
                     .children(error)
                     .child(tabs)
@@ -3230,7 +3290,7 @@ fn render_description(details: &PrDetails, theme: &gpui_kit::component::Theme) -
     clippy::too_many_arguments,
     reason = "a presentation helper; bundling them would only add a struct"
 )]
-fn comment_card(
+pub(super) fn comment_card(
     id: (&'static str, usize),
     number: u64,
     ix: usize,

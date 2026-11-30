@@ -1,4 +1,5 @@
-//! GitHub issue context for worktree creation.
+//! GitHub issues: the context a worktree is created from, and (`list`)
+//! what the Issues tab shows.
 
 use std::path::Path;
 
@@ -6,6 +7,13 @@ use anyhow::{Context as _, Result, ensure};
 use serde::Deserialize;
 
 use crate::{gh, repository_identity};
+
+mod list;
+
+pub use list::{
+    ClosingPr, IssueDetails, IssueLabel, IssueState, IssueSummary, find_issue, issue_details,
+    list_issues, search_issues,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Issue {

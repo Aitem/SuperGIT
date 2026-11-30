@@ -140,7 +140,7 @@ impl SuperGitApp {
             .is_ok_and(|status| status.branch.is_some() && status.head_oid.is_some());
         Button::new("publish-worktree-pr")
             .label("New draft PR")
-            .small()
+            .xsmall()
             .outline()
             .tooltip(if ready {
                 "Publish this worktree’s branch and open a draft pull request"
@@ -314,7 +314,7 @@ impl SuperGitApp {
         self.set_pr_scope(path.clone(), true, cx);
         let search = self.pulls.search.clone();
         search.update(cx, |input, cx| input.set_value("", window, cx));
-        self.select_pr(path, pr.number, cx);
+        self.open_pr(path, pr.number, cx);
     }
 
     pub(super) fn render_publish_dialog(
