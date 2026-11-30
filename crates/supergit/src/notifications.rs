@@ -1,4 +1,6 @@
-//! Desktop notifications carry an exact provider-scoped conversation destination.
+//! Desktop notifications carry an exact provider-scoped conversation destination
+//! and say where and what: the project and worktree, the event, then one
+//! sentence on what the agent did or wants (`chat::notice`).
 
 use std::path::PathBuf;
 
@@ -23,6 +25,17 @@ pub struct Target {
     pub worktree: PathBuf,
     pub provider: String,
     pub conversation: String,
+}
+
+/// A notification's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    /// Where: "repo / worktree".
+    pub title: String,
+    /// What happened: "Claude finished".
+    pub subtitle: String,
+    /// What the agent did or wants, in a sentence; may be empty.
+    pub body: String,
 }
 
 #[cfg(test)]

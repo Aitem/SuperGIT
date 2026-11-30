@@ -7,7 +7,16 @@ for the author and colleagues: macOS and Linux, GitHub only (via `gh`).
 Platform differences stay behind small seams; keep both working:
 - `notifications.rs` → `notifications/macos.rs` (UserNotifications, objc2;
   a macOS-only dependency) or `notifications/freedesktop.rs` (notify-rust
-  over D-Bus, click = default action).
+  over D-Bus, click = default action). A banner says where, what and how
+  (`notifications::Message`): title `repo / worktree`, subtitle the event
+  ("Claude finished"; Linux puts it on the body's first line), body one
+  sentence from `chat/notice.rs`: the call asked about, the question, the
+  error, or for a finished turn Claude Haiku's summary
+  (`sg_claude::summary`: one-shot `claude -p --model haiku` without
+  session, tools, MCP or user settings, in the temp dir; 8 s, else the
+  reply's opening, `sg_agents::digest`). Agent TUIs read their transcript's
+  tail. The sound waits for the banner; neither comes once the user got to
+  the conversation. Screenshot runs never call Haiku.
 - `sound.rs` (Settings ▸ Notifications: a sound per event, beside the
   banner) → `sound/macos.rs` (`NSSound`, the system alert sounds) or
   `sound/freedesktop.rs` (sound theme ids: `canberra-gtk-play`, else

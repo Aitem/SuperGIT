@@ -11,7 +11,7 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui_kit::App;
 use notify_rust::{Hint, Notification, Timeout};
 
-use super::Target;
+use super::{Message, Target};
 
 static ACTIVATIONS: OnceLock<UnboundedSender<Target>> = OnceLock::new();
 /// Conversation thread → the id of its notification on screen.
@@ -30,7 +30,7 @@ pub fn request_permission(_cx: &App) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("No notification server on the session bus: {e}"))
 }
 
-pub fn deliver(target: &Target, _revision: u64, title: &str, body: &str, _cx: &App) {
+pub fn deliver(target: &Target, _revision: u64, message: &Message, _cx: &App) {
     let thread = format!(
         "{}:{}:{}",
         target.repository.display(),
@@ -38,7 +38,13 @@ pub fn deliver(target: &Target, _revision: u64, title: &str, body: &str, _cx: &A
         target.conversation
     );
     let target = target.clone();
-    let (title, body) = (title.to_owned(), body.to_owned());
+    // Freedesktop has no subtitle: the event opens the body.
+    let title = message.title.clone();
+    let body = [message.subtitle.as_str(), message.body.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     // Showing blocks on D-Bus, and waiting for the click blocks until the
     // notification closes: both stay off the UI thread.
     let spawned = std::thread::Builder::new()

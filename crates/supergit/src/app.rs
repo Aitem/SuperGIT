@@ -2354,60 +2354,14 @@ impl SuperGitApp {
         self.notified
             .insert(key.clone(), chat.read(cx).attention().revision);
         cx.observe(chat, move |this, chat, cx| {
-            let state = chat.read(cx).attention().clone();
-            let local_id = chat.read(cx).local_id().to_string();
-            let provider = chat.read(cx).provider();
-            let revision_changed =
-                this.notified.insert(key.clone(), state.revision) != Some(state.revision);
-            let focused = this.active_root() == Some(repository.as_path())
-                && this.selected.as_ref() == Some(&path)
-                && this.chat_shown()
-                && !this.cleanup_results_open
-                && this.switcher.is_none()
-                && this.cleanup_preview.is_none()
-                && this.rebase_dialog.is_none()
-                && this
-                    .active_chat_entity()
-                    .is_some_and(|active| active == chat)
-                && cx.windows().first().is_some_and(|window| {
-                    window
-                        .update(cx, |_, window, _| window.is_window_active())
-                        .unwrap_or(false)
-                });
+            let revision = chat.read(cx).attention().revision;
+            let revision_changed = this.notified.insert(key.clone(), revision) != Some(revision);
+            let focused = this.chat_focused(&repository, &path, &chat, cx);
             if focused && chat.read(cx).follows_tail(cx) {
                 chat.update(cx, |chat, cx| chat.mark_seen(cx));
             }
             if revision_changed {
-                let settings = crate::settings::load();
-                let needs_you = matches!(state.kind, Kind::Approval | Kind::Question);
-                if state.should_notify(focused, true, true)
-                    && let Some(sound) = settings.sound(needs_you)
-                {
-                    crate::sound::play(sound);
-                }
-                if state.should_notify(
-                    focused,
-                    settings.notify_approvals,
-                    settings.notify_completions,
-                ) {
-                    notifications::deliver(
-                        &notifications::Target {
-                            repository: repository.clone(),
-                            worktree: path.clone(),
-                            provider: provider.as_str().into(),
-                            conversation: local_id,
-                        },
-                        state.revision,
-                        &match state.kind {
-                            Kind::Approval => format!("{} needs your approval", provider.label()),
-                            Kind::Question => format!("{} has a question", provider.label()),
-                            Kind::Failed => format!("{} task failed", provider.label()),
-                            _ => format!("{} task completed", provider.label()),
-                        },
-                        &chat.read(cx).title(),
-                        cx,
-                    );
-                }
+                this.announce(&repository, &path, &chat, focused, cx);
             }
             this.queue_persist(cx);
             cx.notify();
@@ -2417,6 +2371,136 @@ impl SuperGitApp {
             ChatEvent::PickedView(view) => this.remember_agent_view(*view, cx),
         })
         .detach();
+    }
+
+    /// The user is looking at this conversation: it is the selected
+    /// worktree's chat on screen, with nothing over it, in the active window.
+    fn chat_focused(
+        &self,
+        repository: &Path,
+        path: &Path,
+        chat: &Entity<ChatSession>,
+        cx: &mut App,
+    ) -> bool {
+        self.active_root() == Some(repository)
+            && self.selected.as_deref() == Some(path)
+            && self.chat_shown()
+            && !self.cleanup_results_open
+            && self.switcher.is_none()
+            && self.cleanup_preview.is_none()
+            && self.rebase_dialog.is_none()
+            && self
+                .active_chat_entity()
+                .is_some_and(|active| active == *chat)
+            && cx.windows().first().is_some_and(|window| {
+                window
+                    .update(cx, |_, window, _| window.is_window_active())
+                    .unwrap_or(false)
+            })
+    }
+
+    /// A conversation's new attention state, announced: its sound and a
+    /// banner saying where (project / worktree), what happened, and in a
+    /// sentence what the agent did or wants. The sentence may take a few
+    /// seconds (Haiku sums up a finished turn): the sound waits for the
+    /// banner, and neither comes if the user got to the conversation first.
+    fn announce(
+        &mut self,
+        repository: &Path,
+        path: &Path,
+        chat: &Entity<ChatSession>,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let state = chat.read(cx).attention().clone();
+        let settings = crate::settings::load();
+        let needs_you = matches!(state.kind, Kind::Approval | Kind::Question);
+        let sound = state
+            .should_notify(focused, true, true)
+            .then(|| settings.sound(needs_you).map(str::to_string))
+            .flatten();
+        if !state.should_notify(
+            focused,
+            settings.notify_approvals,
+            settings.notify_completions,
+        ) {
+            if let Some(sound) = sound {
+                crate::sound::play(&sound);
+            }
+            return;
+        }
+        let session = chat.read(cx);
+        let provider = session.provider();
+        let target = notifications::Target {
+            repository: repository.to_path_buf(),
+            worktree: path.to_path_buf(),
+            provider: provider.as_str().into(),
+            conversation: session.local_id().to_string(),
+        };
+        let source = session.notice_source(state.kind);
+        // With nothing to say, the conversation's name at least.
+        let fallback = session.title();
+        let title = self.place_label(repository, path);
+        let subtitle = match state.kind {
+            Kind::Approval => format!("{} needs your approval", provider.label()),
+            Kind::Question => format!("{} has a question", provider.label()),
+            Kind::Failed => format!("{} failed", provider.label()),
+            _ => format!("{} finished", provider.label()),
+        };
+        // A thread of its own: summing up waits seconds on `claude`.
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("notification".into())
+            .spawn(move || {
+                let _ = tx.send(source.body());
+            });
+        let (repository, path) = (repository.to_path_buf(), path.to_path_buf());
+        let chat = chat.downgrade();
+        let revision = state.revision;
+        cx.spawn(async move |this, cx| {
+            let body = rx.await.ok().flatten();
+            let _ = this.update(cx, |this, cx| {
+                let Some(chat) = chat.upgrade() else {
+                    return;
+                };
+                let now = chat.read(cx).attention();
+                if now.revision != revision
+                    || !now.unread
+                    || this.chat_focused(&repository, &path, &chat, cx)
+                {
+                    return;
+                }
+                if let Some(sound) = sound {
+                    crate::sound::play(&sound);
+                }
+                let message = notifications::Message {
+                    title,
+                    subtitle,
+                    body: body.unwrap_or(fallback),
+                };
+                notifications::deliver(&target, revision, &message, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Where a conversation runs, in its notifications: "repo / worktree"
+    /// as the header says it, a folder project's name alone.
+    fn place_label(&self, root: &Path, worktree: &Path) -> String {
+        let project = projects::project_name(root);
+        if self.is_folder_project(root) {
+            return project;
+        }
+        let worktrees = if self.active_root() == Some(root) {
+            Some(self.worktrees.as_slice())
+        } else {
+            self.snapshot_scope(root).map(|(_, worktrees)| worktrees)
+        };
+        let name = worktrees
+            .and_then(|list| list.iter().find(|info| info.path() == worktree))
+            .map(WorktreeInfo::name)
+            .unwrap_or_else(|| projects::project_name(worktree));
+        format!("{project} / {name}")
     }
 
     fn attention_entries(&self, kind: Kind, cx: &App) -> Vec<Entry> {

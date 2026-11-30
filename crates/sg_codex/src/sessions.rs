@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
+use sg_agents::digest::TurnDigest;
 use sg_agents::{AgentState, Provider, Session, age, clean, owning_worktree};
 
 const TAIL_BYTES: u64 = 256 * 1024;
@@ -277,6 +278,60 @@ fn read_tail(path: &Path, len: u64, mtime: SystemTime) -> Option<Tail> {
     })
 }
 
+/// The latest turn of a rollout (its last 256 KiB): the prompt and the
+/// agent's last message after it, for a notification.
+pub fn last_turn(rollout: &Path) -> Option<TurnDigest> {
+    let mut file = File::open(rollout).ok()?;
+    let len = file.metadata().ok()?.len();
+    let tail = read_range(&mut file, len.saturating_sub(TAIL_BYTES), len)?;
+    Some(turn_of(&tail))
+}
+
+fn turn_of(tail: &str) -> TurnDigest {
+    let mut digest = TurnDigest::default();
+    // Walk backwards; the first line may be cut, which just fails to parse.
+    for line in tail.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let payload = v.get("payload").unwrap_or(&Value::Null);
+        if v.get("type").and_then(Value::as_str) == Some("event_msg")
+            && let Some(request) = prompt(payload)
+        {
+            digest.request = Some(request);
+            break;
+        }
+        if digest.reply.is_none() {
+            digest.reply = agent_message(&v)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(String::from);
+        }
+    }
+    digest
+}
+
+/// The text of an agent message, whichever record carries it: the turn's
+/// `task_complete`, an `agent_message` event or the response item itself.
+fn agent_message(v: &Value) -> Option<&str> {
+    let payload = v.get("payload")?;
+    let kind = payload.get("type").and_then(Value::as_str)?;
+    match (v.get("type").and_then(Value::as_str)?, kind) {
+        ("event_msg", "task_complete") => payload.get("last_agent_message")?.as_str(),
+        ("event_msg", "agent_message") => payload.get("message")?.as_str(),
+        ("response_item", "message")
+            if payload.get("role").and_then(Value::as_str) == Some("assistant") =>
+        {
+            payload
+                .get("content")?
+                .as_array()?
+                .iter()
+                .find_map(|part| part.get("text").and_then(Value::as_str))
+        }
+        _ => None,
+    }
+}
+
 /// A prompt the user typed, from an `event_msg` payload: `user_message`
 /// (older CLIs) or a completed `UserMessage` item.
 fn prompt(payload: &Value) -> Option<String> {
@@ -310,6 +365,24 @@ fn read_range(file: &mut File, start: u64, end: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_turn_reads_the_prompt_and_the_final_message() {
+        use serde_json::json;
+        let lines = [
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Old"}}),
+            json!({"type": "event_msg", "payload": {"type": "user_message", "message": "Почини сборку"}}),
+            json!({"type": "response_item", "payload": {"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Сначала посмотрю."}]}}),
+            json!({"type": "event_msg", "payload": {"type": "task_complete",
+                "last_agent_message": "Сборка снова проходит."}}),
+            json!({"type": "event_msg", "payload": {"type": "token_count"}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let digest = turn_of(&text);
+        assert_eq!(digest.request.as_deref(), Some("Почини сборку"));
+        assert_eq!(digest.reply.as_deref(), Some("Сборка снова проходит."));
+    }
 
     fn write(path: &Path, lines: &[Value]) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

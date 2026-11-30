@@ -11,12 +11,14 @@
 //! This crate is UI-agnostic: [`process`] owns the child process and the wire
 //! protocol, [`conversation`] folds events into the shared chat model
 //! (`sg_agents::chat`), [`tools`] summarizes Claude's tool calls and
-//! [`questions`] turns `AskUserQuestion` into a question form.
+//! [`questions`] turns `AskUserQuestion` into a question form; [`summary`]
+//! asks Haiku for a sentence on what a turn did (notifications).
 #![forbid(unsafe_code)]
 
 pub mod conversation;
 pub mod process;
 pub mod questions;
+pub mod summary;
 pub mod tools;
 
 pub use conversation::{

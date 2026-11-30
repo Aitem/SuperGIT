@@ -3,6 +3,7 @@
 //! - [`Provider`]: which agent (Claude Code, Codex); sessions are identified
 //!   by `(provider, session id)`.
 //! - [`chat`]: the conversation model every adapter folds its events into.
+//! - [`digest`]: what the latest turn came to, for notifications.
 //! - [`process`]: what the UI needs from a running agent.
 //! - Claude Code session discovery (this module), read from the transcripts
 //!   Claude Code already writes to `~/.claude/projects/<encoded
@@ -13,6 +14,7 @@
 //! modification time; precise state (hooks over a socket) is a later step.
 
 pub mod chat;
+pub mod digest;
 pub mod process;
 
 use std::collections::HashMap;
