@@ -78,6 +78,32 @@ impl ChatSession {
         }
     }
 
+    /// Text for the agent goes into its TUI, started or about to resume.
+    /// A new terminal conversation has the composer for it instead.
+    pub(super) fn types_into_terminal(&self) -> bool {
+        self.is_terminal() && !self.is_fresh()
+    }
+
+    /// A new terminal conversation from its composer: launch the TUI and
+    /// type `text` in once it is ready (and press Enter with `submit`);
+    /// false while Git holds the worktree.
+    pub(super) fn launch_terminal_with(
+        &mut self,
+        text: String,
+        submit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.launch_terminal(window, cx) {
+            return false;
+        }
+        if !text.is_empty() {
+            self.type_into_terminal(text, submit, cx);
+        }
+        self.focus(window, cx);
+        true
+    }
+
     /// A terminal conversation with history on screen resumes its TUI on
     /// its own, once: the panel shows the session, not a Resume button. Not
     /// a Claude session another process has open (another SuperGIT, a
@@ -509,7 +535,7 @@ impl ChatSession {
                         AgentView::Terminal => "Use the agent's own terminal UI",
                     })
             }))
-            .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
+            .on_click(cx.listener(|this, clicked: &Vec<usize>, window, cx| {
                 let choice = if clicked.first() == Some(&1) {
                     AgentView::Terminal
                 } else {
@@ -517,6 +543,7 @@ impl ChatSession {
                 };
                 this.set_view(choice, cx);
                 cx.emit(super::ChatEvent::PickedView(choice));
+                this.focus(window, cx);
             }));
         v_flex()
             .items_center()
@@ -525,15 +552,37 @@ impl ChatSession {
             .child(choice("View", views))
     }
 
-    /// Start (or Resume): the one thing to do on a new conversation's
-    /// screen, in either view, as wide as the choices above it.
-    pub(super) fn render_start(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
+    /// Under a new conversation's choices, in a slot of the same height
+    /// in either view (switching it moves nothing): a chat says its agent
+    /// starts with the first message, the composer's below; a terminal
+    /// offers Start too, to launch its TUI with nothing typed in. Send is
+    /// the primary button then.
+    pub(super) fn render_how_it_starts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let slot = h_flex().h(px(START_HEIGHT)).justify_center();
+        if self.is_terminal() {
+            slot.child(self.render_start("Start", false, cx))
+        } else {
+            slot.text_sm().child(format!(
+                "{} starts with your first message",
+                self.provider().label()
+            ))
+        }
+    }
+
+    /// Start (or Resume) a terminal conversation, as wide as the choices
+    /// above it.
+    pub(super) fn render_start(
+        &self,
+        label: &'static str,
+        primary: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
         let tooltip = if self.git_busy {
             "Wait for the Git operation on this worktree to finish"
-        } else if !self.is_terminal() {
-            "Open the chat to type the first message"
         } else if self.convo.session_id.is_some() && self.has_history() {
             "Reopen this session in the agent's terminal UI"
+        } else if self.is_fresh() {
+            "Launch the agent's terminal UI without a first message"
         } else {
             "Launch the agent's terminal UI in this worktree"
         };
@@ -541,7 +590,7 @@ impl ChatSession {
             .label(label)
             .large()
             .w(px(NEW_SESSION_WIDTH))
-            .primary()
+            .when(primary, |button| button.primary())
             .disabled(self.git_busy)
             .tooltip(tooltip)
             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
@@ -613,12 +662,11 @@ impl ChatSession {
             return div().into_any_element();
         };
         let Some(view) = terminal.view.clone() else {
-            // Not started: new (the agent and the view still to pick), Git
+            // Not started (a new one shows the chat's new screen): Git
             // holds the worktree, or the session is open in another process.
-            let fresh = self.is_fresh();
             let resume = self.convo.session_id.is_some() && self.has_history();
-            // The panel's header names the agent: here only the choices,
-            // then the one thing to do, a button as wide as they are.
+            // The panel's header names the agent: here only the one thing
+            // to do.
             return v_flex()
                 .size_full()
                 .items_center()
@@ -626,12 +674,11 @@ impl ChatSession {
                 .gap_8()
                 .px_6()
                 .text_color(theme.muted_foreground)
-                .when(fresh, |el| el.child(self.render_new_choices(cx)))
                 .child(
                     v_flex()
                         .items_center()
                         .gap_2()
-                        .child(self.render_start(if resume { "Resume" } else { "Start" }, cx))
+                        .child(self.render_start(if resume { "Resume" } else { "Start" }, true, cx))
                         .when_some(terminal.elsewhere, |el, pid| {
                             el.child(div().max_w(px(320.)).text_xs().text_center().child(format!(
                                 "Open in another Claude Code process (pid {pid}): \
@@ -701,6 +748,10 @@ fn clean_title(title: &str) -> String {
 /// The width of a new conversation's controls: the choices (two segments
 /// each) and Start line up.
 pub(super) const NEW_SESSION_WIDTH: f32 = 224.;
+
+/// Start's height (a large button): the slot under the choices keeps it in
+/// either view.
+const START_HEIGHT: f32 = 40.;
 
 /// A TUI's own name as its window title ("Claude Code" until Claude names
 /// the session): it says nothing about the conversation.

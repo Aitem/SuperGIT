@@ -145,9 +145,6 @@ pub enum ChatEvent {
 impl EventEmitter<ChatEvent> for ChatSession {}
 
 pub struct ChatSession {
-    /// Start pressed: a new chat shows its composer (the agent itself starts
-    /// with the first message). Until then its screen offers the choices.
-    started: bool,
     git_busy: bool,
     worktree: PathBuf,
     attachments: Vec<Attachment>,
@@ -449,7 +446,6 @@ impl ChatSession {
         });
         let backend = Backend::new(provider, &convo);
         Self {
-            started: false,
             git_busy: false,
             worktree,
             attachments: Vec::new(),
@@ -657,7 +653,7 @@ impl ChatSession {
     /// Text for the user to edit and send: in the composer, or typed into
     /// the agent's prompt in a terminal.
     pub fn set_draft(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_terminal() {
+        if self.types_into_terminal() {
             self.type_into_terminal(text, false, cx);
         } else {
             self.input
@@ -669,35 +665,50 @@ impl ChatSession {
         self.is_terminal() || self.scroller.read(cx).is_following_tail()
     }
 
-    /// A new conversation's screen: the agent and the view still to pick,
-    /// then Start. A draft (restored, or typed in by Ask Agent) skips it.
-    fn choosing(&self, cx: &App) -> bool {
-        self.is_fresh() && !self.started && !self.has_draft(cx)
-    }
-
-    /// Start a new conversation the way it was picked: its TUI, or the chat
-    /// to type the first message in.
+    /// Start a new conversation the way it was picked. A chat starts with
+    /// its first message: here the composer only takes the focus. A
+    /// terminal launches its TUI, with what the composer holds typed in,
+    /// unsent.
     pub fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_terminal() {
-            self.start_terminal(window, cx);
-        } else {
-            self.started = true;
+        if !self.is_terminal() {
             self.focus(window, cx);
-            cx.notify();
+        } else if self.is_fresh() {
+            let draft = self.draft_prompt(cx);
+            if self.launch_terminal_with(draft, false, window, cx) {
+                self.clear_draft(window, cx);
+            }
+        } else {
+            self.start_terminal(window, cx);
         }
     }
 
-    /// Back to the choices (New on an untouched conversation).
-    pub fn offer_choices(&mut self, cx: &mut Context<Self>) {
-        if self.started {
-            self.started = false;
-            cx.notify();
-        }
-    }
-
+    /// Text or attachments in the composer, not sent yet.
     pub fn has_draft(&self, cx: &App) -> bool {
-        !self.is_terminal()
+        !self.types_into_terminal()
             && (!self.input.read(cx).value().is_empty() || !self.attachments.is_empty())
+    }
+
+    /// The composer's text and its attachments, as the agent gets them.
+    fn draft_prompt(&self, cx: &App) -> String {
+        let mut prompt = self.input.read(cx).value().trim().to_string();
+        let contexts = self
+            .attachments
+            .iter()
+            .map(Attachment::prompt)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !contexts.is_empty() {
+            prompt.push_str(crate::agent_context::CONTEXT_MARKER);
+            prompt.push_str(&contexts);
+        }
+        prompt
+    }
+
+    fn clear_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.attachments.clear();
+        self.context_preview = None;
     }
 
     pub fn attach(
@@ -707,7 +718,7 @@ impl ChatSession {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
         attachment.validate_destination(&self.worktree, &self.cwd)?;
-        if self.is_terminal() {
+        if self.types_into_terminal() {
             self.type_into_terminal(attachment.bounded().prompt(), false, cx);
             self.focus(window, cx);
             return Ok(());
@@ -1066,9 +1077,10 @@ impl ChatSession {
 
     // ---- user actions ----------------------------------------------------
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() {
+    /// Send what the composer holds (Enter, Send); a new conversation's
+    /// first message starts its agent.
+    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input.read(cx).value().trim().is_empty() {
             return;
         }
         if let Some(error) = self
@@ -1080,27 +1092,21 @@ impl ChatSession {
             self.items_changed(self.convo.items.len().saturating_sub(1), cx);
             return;
         }
-        let contexts = self
-            .attachments
-            .iter()
-            .map(Attachment::prompt)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut prompt = text;
-        if !contexts.is_empty() {
-            prompt.push_str(crate::agent_context::CONTEXT_MARKER);
-            prompt.push_str(&contexts);
-        }
-        if self.send_text(&prompt, cx) {
-            self.input
-                .update(cx, |state, cx| state.set_value("", window, cx));
-            self.attachments.clear();
-            self.context_preview = None;
+        let prompt = self.draft_prompt(cx);
+        // A new terminal conversation's first message launches its TUI,
+        // which gets the message once it is ready.
+        let sent = if self.is_terminal() && self.is_fresh() {
+            self.launch_terminal_with(prompt, true, window, cx)
+        } else {
+            self.send_text(&prompt, cx)
+        };
+        if sent {
+            self.clear_draft(window, cx);
         }
     }
 
-    /// Send a turn (also used by automation in screenshot builds).
-    pub fn send_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    /// Send a turn.
+    fn send_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if self.git_busy || self.history_loading() {
             return false;
         }
@@ -2028,6 +2034,8 @@ impl ChatSession {
         let theme = cx.theme().clone();
         let busy = self.convo.status.is_busy();
         let loading = self.history_loading();
+        // Only a new terminal conversation shows the composer.
+        let terminal = self.is_terminal();
         let send = if busy {
             Button::new("stop")
                 .icon(IconName::Square)
@@ -2044,6 +2052,8 @@ impl ChatSession {
                     "A Git operation is running"
                 } else if loading {
                     "Loading the conversation…"
+                } else if terminal {
+                    "Launch the agent's terminal UI with this message (Enter)"
                 } else {
                     "Send (Enter)"
                 })
@@ -2146,7 +2156,28 @@ impl ChatSession {
                 )
             })
             .child(self.render_text_box(cx))
-            .child(
+            .child(if terminal {
+                // A new terminal conversation: the TUI has its own mode
+                // and model.
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        // In line with the text box, as the mode's label is.
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pl_2()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Sent to {}'s terminal UI once it starts",
+                                self.provider().label()
+                            )),
+                    )
+                    .child(send)
+            } else {
                 h_flex()
                     .gap_1()
                     .items_center()
@@ -2160,8 +2191,8 @@ impl ChatSession {
                             .child(usage)
                     }))
                     .child(self.render_model_options(cx))
-                    .child(send),
-            );
+                    .child(send)
+            });
         // The edge spans the panel, over the composer's top padding.
         div()
             .flex_none()
@@ -2182,20 +2213,25 @@ impl Render for ChatSession {
         if let Some(above) = self.prompt_above(cx) {
             self.sticky_prompt = above;
         }
+        let fresh = self.is_fresh();
         if self.is_terminal() {
             // On screen: a terminal conversation starts its TUI by itself.
             self.auto_start_terminal(window, cx);
-            return self.render_terminal(cx);
+            // A new one shows the screen a new chat does.
+            if !fresh {
+                return self.render_terminal(cx);
+            }
+        } else {
+            self.load_models(cx);
         }
-        self.load_models(cx);
         self.sync_composer_height(window, cx);
         let theme = cx.theme().clone();
-        let choosing = self.choosing(cx);
         v_flex()
             .size_full()
             .child(if self.convo.items.is_empty() {
                 // The panel's header names the agent: here only the
-                // choices and Start (or that the history is loading).
+                // choices and how it starts, over the composer that takes
+                // the first message (or that the history is loading).
                 v_flex()
                     .flex_1()
                     .items_center()
@@ -2203,9 +2239,9 @@ impl Render for ChatSession {
                     .gap_8()
                     .px_6()
                     .text_color(theme.muted_foreground)
-                    .when(choosing, |el| {
+                    .when(fresh, |el| {
                         el.child(self.render_new_choices(cx))
-                            .child(self.render_start("Start", cx))
+                            .child(self.render_how_it_starts(cx))
                     })
                     .when(self.history_loading(), |el| {
                         el.child(ShimmerText::new("Loading the conversation…").text_sm())
@@ -2238,7 +2274,7 @@ impl Render for ChatSession {
                     .into_any_element()
             })
             .children(self.render_activity(cx))
-            .when(!choosing, |el| el.child(self.render_composer(cx)))
+            .child(self.render_composer(cx))
             .into_any_element()
     }
 }
