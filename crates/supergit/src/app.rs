@@ -3639,7 +3639,12 @@ impl SuperGitApp {
         }
     }
 
+    /// The open issue's text, or the diff selection on screen.
     fn ask_agent(&mut self, _: &AskAgent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.review_shown() && self.tab == ReviewTab::Issues {
+            self.ask_agent_about_issue(false, window, cx);
+            return;
+        }
         match self.context_snapshot(None, ContextScope::Auto, cx) {
             Ok(item) => self.attach_context(item, false, window, cx),
             Err(error) => self.flash(error.to_string(), true, cx),
@@ -3652,6 +3657,10 @@ impl SuperGitApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.review_shown() && self.tab == ReviewTab::Issues {
+            self.ask_agent_about_issue(true, window, cx);
+            return;
+        }
         match self.context_snapshot(None, ContextScope::Auto, cx) {
             Ok(item) => self.attach_context(item, true, window, cx),
             Err(error) => self.flash(error.to_string(), true, cx),

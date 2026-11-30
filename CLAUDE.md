@@ -391,7 +391,9 @@ screenshot window only renders at startup and for the shot itself: anything
 loaded from `render` (the PR tab's `ensure_pulls`) must be due by the first
 frame, so these switches take effect before it. `SUPERGIT_DEBUG_ISSUE=<number>`
 (with `SUPERGIT_TAB=issues`) opens that issue, `SUPERGIT_DEBUG_ISSUE_SCROLL=<px>`
-scrolls it. For rich PR data use a shallow
+scrolls it and `SUPERGIT_DEBUG_ISSUE_ASK=1` asks the agent about it (header
+buttons do not take `SUPERGIT_DEBUG_DRAG` clicks in a background window; the
+bar's do). For rich PR data use a shallow
 clone of a public repository (e.g. `git clone --depth 1
 https://github.com/cli/cli /tmp/x`) — never merge there.
 
@@ -475,7 +477,11 @@ never commit, push or create worktrees there without asking.
   `sg_github::list_issues`). A worktree's issues: the one its branch
   names (`issue/42-…`, as "New worktree from issue" names it) plus
   `linked_issues`, minus `unlinked_issues`; "Start worktree" on an issue
-  opens that dialog with the issue read, and links it.
+  opens that dialog with the issue read, and links it. "Ask agent" on an
+  issue (or `cmd-shift-a` while one is open; Ask Agent in New Conversation
+  too) attaches it to the worktree's conversation on screen, a new one when
+  it has none: `agent_context::issue_attachment` (state, labels,
+  assignees, closing PRs, description, the loaded comments; 16 KB).
 - **A commit's pane** (`app/commit_pane.rs`): the card, then its changes
   (the diff's bar, the file list when `commit_files_open` — toggled by
   the bar's first button, hidden by default — and the diff), scrolling

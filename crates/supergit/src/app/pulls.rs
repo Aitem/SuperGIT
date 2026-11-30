@@ -365,22 +365,7 @@ pub(super) fn ago(time: Option<SystemTime>) -> String {
     }
 }
 
-/// GitHub bodies carry template comments (`<!-- … -->`) the page hides.
-pub(super) fn visible_markdown(body: &str) -> String {
-    let mut out = String::with_capacity(body.len());
-    let mut rest = body;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        match rest[start..].find("-->") {
-            Some(end) => rest = &rest[start + end + 3..],
-            None => {
-                rest = "";
-            }
-        }
-    }
-    out.push_str(rest);
-    out.trim().to_string()
-}
+pub(super) use crate::agent_context::visible_markdown;
 
 fn duration(check: &Check) -> Option<String> {
     let took = check.completed_at?.duration_since(check.started_at?).ok()?;

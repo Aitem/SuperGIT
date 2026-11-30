@@ -809,6 +809,40 @@ impl SuperGitApp {
         self.open_pr(path, number, cx);
     }
 
+    /// The issue open in the selected worktree's tab, as context for its
+    /// agent; an error says what is missing.
+    fn issue_context(&self) -> Result<Attachment, &'static str> {
+        let info = self.selected_info().ok_or("Select a worktree first")?;
+        let number = self
+            .opened_issue(info.path())
+            .ok_or("Open an issue first")?;
+        let details = self
+            .issues
+            .details
+            .get(&number)
+            .and_then(|loaded| loaded.details.value())
+            .ok_or("Wait for the issue's description to load")?;
+        Ok(agent_context::issue_attachment(
+            info.path().to_path_buf(),
+            details,
+        ))
+    }
+
+    /// "Ask agent" (and Ask Agent… while an issue is open): the issue goes
+    /// to the conversation on screen in this worktree, or to a new one
+    /// (`new`, or when the worktree has none yet).
+    pub(super) fn ask_agent_about_issue(
+        &mut self,
+        new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.issue_context() {
+            Ok(item) => self.attach_context(item, new, window, cx),
+            Err(error) => self.flash(error, true, cx),
+        }
+    }
+
     /// "Start worktree": the new worktree dialog, from this issue.
     fn start_issue_worktree(
         &mut self,
@@ -828,7 +862,8 @@ impl SuperGitApp {
 
     /// `SUPERGIT_DEBUG_ISSUE=<number>` (screenshot builds, with
     /// `SUPERGIT_TAB=issues`) opens that issue;
-    /// `SUPERGIT_DEBUG_ISSUE_SCROLL=<px>` scrolls it.
+    /// `SUPERGIT_DEBUG_ISSUE_SCROLL=<px>` scrolls it and
+    /// `SUPERGIT_DEBUG_ISSUE_ASK=1` asks the agent about it once it loads.
     #[cfg(feature = "screenshot")]
     fn debug_issue_once(&mut self, info: &WorktreeInfo, cx: &mut Context<Self>) {
         let Some(number) = std::env::var("SUPERGIT_DEBUG_ISSUE")
@@ -856,6 +891,22 @@ impl SuperGitApp {
             && self.issues.shown == Some(number)
         {
             self.issues.details_scroll.set_offset(point(px(0.), px(-y)));
+        }
+        if loaded
+            && std::env::var_os("SUPERGIT_DEBUG_ISSUE_ASK").is_some()
+            && std::env::var_os("SUPERGIT_DEBUG_ISSUE_ASK_DONE").is_none()
+        {
+            // SAFETY: isolated screenshot builds only, on the main thread.
+            unsafe { std::env::set_var("SUPERGIT_DEBUG_ISSUE_ASK_DONE", "1") };
+            let Some(window) = cx.windows().first().copied() else {
+                return;
+            };
+            let owner = cx.entity();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    owner.update(cx, |this, cx| this.ask_agent_about_issue(false, window, cx));
+                });
+            });
         }
     }
 
@@ -1317,10 +1368,27 @@ impl SuperGitApp {
                     .flex_wrap()
                     .gap_1()
                     .child(
+                        Button::new("issue-ask-agent")
+                            .label("Ask agent")
+                            .xsmall()
+                            .outline()
+                            .disabled(details.is_none())
+                            .tooltip(if details.is_some() {
+                                format!(
+                                    "Attach this issue to the conversation in {name} ({MOD}-shift-a)"
+                                )
+                            } else {
+                                "Wait for the issue's description to load".to_string()
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ask_agent_about_issue(false, window, cx)
+                            })),
+                    )
+                    .child(
                         Button::new("issue-open-browser")
                             .label("Open on GitHub")
                             .xsmall()
-                            .outline()
+                            .ghost()
                             .tooltip("See this issue in your browser")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let r = launch::open_url(&url);

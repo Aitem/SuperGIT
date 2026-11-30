@@ -416,7 +416,7 @@ pub(crate) fn set_app_menus(cx: &mut App) {
                 MenuItem::action("Refresh", app::Refresh),
             ]),
             Menu::new("View").items([
-                MenuItem::action("Ask Agent About Diff Selection", app::AskAgent),
+                MenuItem::action("Ask Agent About Diff Selection or Issue", app::AskAgent),
                 MenuItem::action(
                     "Ask Agent in New Conversation",
                     app::AskAgentNewConversation,
