@@ -38,7 +38,7 @@ impl SuperGitApp {
             self.select_worktree(path.clone(), cx);
             if self.selected.as_ref() == Some(&path) {
                 self.set_tab(ReviewTab::PullRequests, cx);
-                self.select_pr(path.clone(), pr.number, cx);
+                self.open_pr(path.clone(), pr.number, cx);
             }
         }
         let attachment = agent_context::review_attachment(path, pr, thread);

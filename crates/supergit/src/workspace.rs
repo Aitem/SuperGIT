@@ -53,6 +53,11 @@ pub struct WorktreeView {
     pub linked_prs: Vec<u64>,
     /// Pull requests unlinked by hand even though their head is its branch.
     pub unlinked_prs: Vec<u64>,
+    /// Issues linked to this worktree by hand (or by creating it from
+    /// one), beyond the one its branch names (`issue/42-…`).
+    pub linked_issues: Vec<u64>,
+    /// Issues unlinked by hand even though its branch names them.
+    pub unlinked_issues: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -115,8 +120,6 @@ pub struct RepositoryView {
     pub history_height: f32,
     /// File list beside a commit's diff in the History tab.
     pub commit_files_width: f32,
-    /// The pull request list beside a PR's details.
-    pub pulls_width: f32,
     pub chat_open: bool,
     /// The terminal panel under the review (`cmd-j`).
     pub terminal_height: f32,
@@ -155,6 +158,7 @@ pub enum ReviewTab {
     /// The worktree's uncommitted changes (or the branch's, against a base).
     Changes,
     PullRequests,
+    Issues,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -180,7 +184,6 @@ impl Default for RepositoryView {
             changes_width: 300.,
             history_height: 280.,
             commit_files_width: 240.,
-            pulls_width: 320.,
             chat_open: true,
             terminal_height: 280.,
             changes_tree: false,
@@ -198,7 +201,6 @@ impl RepositoryView {
         self.changes_width = finite(self.changes_width, 300.).clamp(140., 600.);
         self.history_height = finite(self.history_height, 280.).clamp(120., 2000.);
         self.commit_files_width = finite(self.commit_files_width, 240.).clamp(140., 600.);
-        self.pulls_width = finite(self.pulls_width, 320.).clamp(200., 640.);
         self.terminal_height = finite(self.terminal_height, 280.).clamp(100., 2000.);
     }
 }

@@ -46,7 +46,7 @@ Controls stay where the hand left them.
 The window reads top to bottom, each level narrower than the one above:
 worktree header (what and where: `repo / worktree /` the conversation) →
 the conversation and the review panel the right rail opens (History,
-Changes, Pull requests) → each column's bar (the conversation's Git bar:
+Changes, Pull requests, Issues) → each column's bar (the conversation's Git bar:
 branch state and actions; search, filters, view options) → content.
 
 - A control lives at the level it acts on. Branch actions go in the Git

@@ -1,12 +1,15 @@
 //! The main window: worktrees on the left, the selected worktree's changes,
-//! history, agent sessions and pull requests on the right.
+//! history, agent sessions, pull requests and issues on the right.
 
 mod sync;
 
 mod base;
 mod commit_pane;
+mod drill;
+pub(crate) use drill::BACK_KEYS;
 mod edit;
 mod issue_worktree;
+mod issues;
 mod projects;
 mod pulls;
 pub(crate) mod settings_window;
@@ -90,7 +93,8 @@ actions!(
         ToggleKeepWorktree,
         CleanUpWorktree,
         UpdateBase,
-        CheckForUpdates
+        CheckForUpdates,
+        ReviewBack
     ]
 );
 
@@ -105,6 +109,7 @@ impl ReviewTab {
         match name {
             "changes" => Self::Changes,
             "prs" | "pr" => Self::PullRequests,
+            "issues" | "issue" => Self::Issues,
             _ => Self::History,
         }
     }
@@ -120,7 +125,6 @@ enum LayoutPanel {
     /// The commit tree's height above a commit's details.
     History,
     CommitFiles,
-    Pulls,
 }
 
 /// The project a sidebar row belongs to: the active one (live data, every
@@ -247,6 +251,8 @@ pub struct SuperGitApp {
     prs_loaded: bool,
     /// The Pull requests tab: search, scope, details, merging.
     pulls: pulls::Pulls,
+    /// The Issues tab: the list, search, scope, an issue in depth.
+    issues: issues::Issues,
 
     selected: Option<PathBuf>,
     /// What the review panel shows (or shows again when it opens); saved
@@ -392,6 +398,7 @@ impl SuperGitApp {
         let changes_difft = cx.new(|cx| DifftView::new(diff_mode(diff_layout), cx));
         let commit_difft = cx.new(|cx| DifftView::new(diff_mode(diff_layout), cx));
         let pulls = pulls::Pulls::new(window, diff_layout, cx);
+        let issues = issues::Issues::new(window, cx);
 
         let mut persisted = workspace::load();
         if let Some(project) = &project {
@@ -497,6 +504,7 @@ impl SuperGitApp {
             prs_error: None,
             prs_loaded: false,
             pulls,
+            issues,
             selected: None,
             tab,
             details: Details::default(),
@@ -1009,7 +1017,6 @@ impl SuperGitApp {
             LayoutPanel::Changes => view.changes_width = width,
             LayoutPanel::History => view.history_height = width,
             LayoutPanel::CommitFiles => view.commit_files_width = width,
-            LayoutPanel::Pulls => view.pulls_width = width,
         }
         view.sanitize();
         self.queue_persist(cx);
@@ -2281,6 +2288,7 @@ impl SuperGitApp {
         self.prs_error = None;
         self.prs_loaded = false;
         self.pulls.reset(cx);
+        self.issues.reset();
         self.staged_commit = None;
         self.selected = None;
         self.reset_details(cx);
@@ -2827,6 +2835,7 @@ impl SuperGitApp {
         }
         self.history_generation += 1;
         self.history_task = None;
+        self.issues.invalidate();
         self.start_polling(cx);
     }
 
@@ -3153,8 +3162,9 @@ impl SuperGitApp {
     }
 
     /// The review panel: what the rail's selected button shows. History is
-    /// the commit tree with the commit picked in it beside; Changes and Pull
-    /// requests fill the panel. `width` is the panel's.
+    /// the commit tree with the commit picked in it beside; Changes, Pull
+    /// requests and Issues fill the panel (an opened PR or issue takes its
+    /// list's place). `width` is the panel's.
     fn render_review_panel(
         &mut self,
         info: &WorktreeInfo,
@@ -3220,6 +3230,10 @@ impl SuperGitApp {
             ReviewTab::PullRequests => {
                 self.ensure_pulls(cx);
                 self.render_pulls(info, width, cx)
+            }
+            ReviewTab::Issues => {
+                self.ensure_issues(cx);
+                self.render_issues(info, cx)
             }
         }
     }
@@ -3498,6 +3512,9 @@ impl SuperGitApp {
             ReviewTab::PullRequests => {
                 let (state, patch, comparison) = self.pr_diff_context()?;
                 (state, patch, comparison, None)
+            }
+            ReviewTab::Issues => {
+                anyhow::bail!("Open Changes, History or a pull request's files first")
             }
         };
         let patch_text = patch.value().ok_or_else(|| {
@@ -4951,7 +4968,7 @@ impl SuperGitApp {
     }
 
     /// The rail at the right edge, under the worktree's header: one square
-    /// per review panel (History, Changes, Pull requests). A click shows
+    /// per review panel (History, Changes, Pull requests, Issues). A click shows
     /// that panel right of the conversation, or hides it when it is the one
     /// shown. The shown one sits on a background; hovered, a square shows
     /// its name at once to its left. Every square is as wide as the rail,
@@ -4997,6 +5014,15 @@ impl SuperGitApp {
                 "rail-pulls",
                 IconName::GitPullRequest,
                 format!("Pull requests · {open_prs} open"),
+            ),
+            (
+                ReviewTab::Issues,
+                "rail-issues",
+                IconName::CircleDot,
+                match self.issues.open_count() {
+                    Some(open) => format!("Issues · {open} open"),
+                    None => "Issues".to_string(),
+                },
             ),
         ];
         let squares = items.map(|(tab, id, icon, label)| {
@@ -5317,6 +5343,7 @@ impl Render for SuperGitApp {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_history))
+            .on_action(cx.listener(Self::review_back))
             .on_action(cx.listener(Self::new_chat_action))
             .on_action(cx.listener(Self::update_creation_base))
             .on_action(cx.listener(Self::open_switcher))
@@ -5429,7 +5456,7 @@ fn elastic(content: impl IntoElement) -> Div {
         .child(content)
 }
 
-/// `SUPERGIT_TAB=history|changes|prs` opens the review panel on that tab at
+/// `SUPERGIT_TAB=history|changes|prs|issues` opens the review panel on that tab at
 /// startup.
 fn initial_tab() -> Option<ReviewTab> {
     std::env::var("SUPERGIT_TAB")

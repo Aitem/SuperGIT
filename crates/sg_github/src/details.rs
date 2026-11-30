@@ -370,16 +370,16 @@ struct Repository {
 }
 
 #[derive(Deserialize)]
-struct Login {
-    login: String,
+pub(crate) struct Login {
+    pub(crate) login: String,
 }
 
 #[derive(Deserialize)]
-struct Nodes<T> {
+pub(crate) struct Nodes<T> {
     #[serde(default = "Vec::new")]
-    nodes: Vec<T>,
+    pub(crate) nodes: Vec<T>,
     #[serde(default, rename = "totalCount")]
-    total_count: u64,
+    pub(crate) total_count: u64,
 }
 
 impl<T> Default for Nodes<T> {
@@ -509,7 +509,7 @@ struct RawWorkflow {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RawComment {
+pub(crate) struct RawComment {
     author: Option<Login>,
     #[serde(default)]
     body: String,
@@ -555,17 +555,17 @@ struct RawThread {
     comments: Nodes<RawComment>,
 }
 
-fn login(author: Option<Login>) -> String {
+pub(crate) fn login(author: Option<Login>) -> String {
     // Deleted accounts come back as `null`; GitHub shows them as "ghost".
     author.map_or_else(|| "ghost".to_string(), |a| a.login)
 }
 
-fn time(value: Option<&str>) -> Option<SystemTime> {
+pub(crate) fn time(value: Option<&str>) -> Option<SystemTime> {
     value.and_then(parse_timestamp)
 }
 
 impl RawComment {
-    fn into_comment(self) -> Comment {
+    pub(crate) fn into_comment(self) -> Comment {
         Comment {
             author: login(self.author),
             body: self.body,

@@ -92,8 +92,9 @@ gpui_kit::assets::icon_assets!(
         // The History tab's scope (and the rail's History).
         GitGraph,
         GitCommitVertical,
-        // The right rail's Pull requests.
-        GitPullRequest
+        // The right rail's Pull requests and Issues.
+        GitPullRequest,
+        CircleDot
     ]
 );
 
@@ -176,6 +177,10 @@ mod tests {
             IconName::GitCommitVertical,
             // The right rail.
             IconName::GitPullRequest,
+            IconName::CircleDot,
+            // An opened pull request's or issue's bar.
+            IconName::ChevronLeft,
+            IconName::ChevronUp,
         ] {
             let path = icon.path();
             assert!(

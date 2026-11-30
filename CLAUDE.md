@@ -42,7 +42,7 @@ crates/
   sg_git/      git core: worktrees, status, log, diffs (git CLI, porcelain -z);
                difftastic.rs runs the optional `difft` and aligns its JSON;
                submodule.rs inlines changed submodules' own diffs
-  sg_github/   pull requests through the `gh` CLI
+  sg_github/   pull requests and issues through the `gh` CLI
   sg_agents/   provider-neutral agent layer: `Provider`, chat model
                (chat.rs: Conversation/Item/PermissionRequest), `AgentProcess`
                trait (process.rs); Claude Code session discovery (lib.rs)
@@ -361,7 +361,7 @@ SUPERGIT_TAB=changes SUPERGIT_SCREENSHOT=/tmp/ui.png SUPERGIT_SCREENSHOT_DELAY=6
 
 Then read the PNG. Use this to verify every UI change. Screenshot runs open a
 real (unfocused) window — keep them few, the user may be working.
-`SUPERGIT_TAB=history|changes|prs` opens the review panel on that tab;
+`SUPERGIT_TAB=history|changes|prs|issues` opens the review panel on that tab;
 `SUPERGIT_CHANGES_TREE=1` (screenshot builds) shows the Changes list as a tree;
 `SUPERGIT_DEBUG_REBASE=<branch>` (screenshot builds) opens the Rebase dialog;
 `SUPERGIT_DEBUG_COMMIT=<sha prefix>` (screenshot builds) selects that History
@@ -384,12 +384,14 @@ instead of the main window (on macOS AppKit draws it into the PNG:
 clicks the first banner and branch checkboxes after 2 s, to check the way
 back to the app;
 `SUPERGIT_DEBUG_PR=<number>` (screenshot builds, with `SUPERGIT_TAB=prs`)
-selects that pull request, `SUPERGIT_DEBUG_PR_SCROLL=<px>` scrolls its details
+opens that pull request, `SUPERGIT_DEBUG_PR_SCROLL=<px>` scrolls its details
 (conversation, review threads), `SUPERGIT_DEBUG_PR_FILES=1` opens its Files
 tab (diff) and `SUPERGIT_DEBUG_PR_MERGE=1` opens its merge dialog. A background
 screenshot window only renders at startup and for the shot itself: anything
 loaded from `render` (the PR tab's `ensure_pulls`) must be due by the first
-frame, so these switches take effect before it. For rich PR data use a shallow
+frame, so these switches take effect before it. `SUPERGIT_DEBUG_ISSUE=<number>`
+(with `SUPERGIT_TAB=issues`) opens that issue, `SUPERGIT_DEBUG_ISSUE_SCROLL=<px>`
+scrolls it. For rich PR data use a shallow
 clone of a public repository (e.g. `git clone --depth 1
 https://github.com/cli/cli /tmp/x`) — never merge there.
 
@@ -451,7 +453,7 @@ never commit, push or create worktrees there without asking.
   panel and the status bar, full width. While the conversation is hidden
   (`cmd-l`) the Git bar spans the review panel.
 - **Review panel and right rail**: the rail (`render_review_rail`) holds
-  History, Changes and Pull requests squares (`ReviewTab`); a click shows
+  History, Changes, Pull requests and Issues squares (`ReviewTab`); a click shows
   that panel right of the conversation, a click on the shown one hides
   it. `RepositoryView::review_open` / `review_tab` / `review_width`
   (the panel keeps its width when the window resizes; the conversation
@@ -462,6 +464,18 @@ never commit, push or create worktrees there without asking.
   `history_height`), picked again or closed (×) it goes, and opening
   History starts on the tree alone. History loads only while it is on
   screen.
+- **Pull requests and Issues** (`app/pulls.rs`, `app/issues.rs`): a list
+  (search bar, then "This worktree · n" / "All · n") whose row opens the
+  item in the list's place, the panel's full width (`app/drill.rs`): a
+  bar over it goes back (`ReviewBack`: `cmd-[`, `alt-left` on Linux;
+  View ▸ Back to List) and steps to its neighbours in the list, which
+  keeps its scroll and highlights the item opened last. Per worktree:
+  `selected` (highlight) and `opened`. Issues load only while their tab
+  is on screen (one GraphQL call: open + recently closed;
+  `sg_github::list_issues`). A worktree's issues: the one its branch
+  names (`issue/42-…`, as "New worktree from issue" names it) plus
+  `linked_issues`, minus `unlinked_issues`; "Start worktree" on an issue
+  opens that dialog with the issue read, and links it.
 - **A commit's pane** (`app/commit_pane.rs`): the card, then its changes
   (the diff's bar, the file list when `commit_files_open` — toggled by
   the bar's first button, hidden by default — and the diff), scrolling

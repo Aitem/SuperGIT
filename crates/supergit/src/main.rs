@@ -113,6 +113,8 @@ fn bind_terminal_keys(cx: &mut App) {
         cx.bind_keys(
             [
                 "ctrl-c", "ctrl-v", "ctrl-r", "ctrl-o", "ctrl-l", "ctrl-b", "ctrl-n", "ctrl-p",
+                // Back (`app::BACK_KEYS`): a word left in shells.
+                "alt-left",
             ]
             .map(|keys| KeyBinding::new(keys, NoAction {}, context)),
         );
@@ -224,6 +226,7 @@ fn main() -> Result<()> {
             KeyBinding::new(shortcut!("p"), app::OpenSwitcher, None),
             KeyBinding::new(shortcut!(","), app::OpenSettings, None),
             KeyBinding::new(shortcut!("shift-a"), app::AskAgent, None),
+            KeyBinding::new(app::BACK_KEYS, app::ReviewBack, None),
             KeyBinding::new("up", app::SwitcherPrevious, Some("Switcher")),
             KeyBinding::new("down", app::SwitcherNext, Some("Switcher")),
             KeyBinding::new("escape", app::CloseSwitcher, Some("Switcher")),
@@ -428,6 +431,7 @@ pub(crate) fn set_app_menus(cx: &mut App) {
                 MenuItem::action("Toggle Agent Panel", app::ToggleClaude),
                 MenuItem::action("Toggle Terminal", app::ToggleTerminal),
                 MenuItem::action("Toggle History", app::ToggleHistory),
+                MenuItem::action("Back to List", app::ReviewBack),
                 MenuItem::action("New Agent Conversation", app::NewClaudeChat),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Appearance").items(appearance::menu_items(cx))),
