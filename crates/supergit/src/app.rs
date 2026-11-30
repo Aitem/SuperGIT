@@ -1800,7 +1800,14 @@ impl SuperGitApp {
                             app.open_session_chat(s, window, cx);
                         }
                     } else if let Some(prompt) = spec.strip_prefix("prompt:") {
-                        app.new_chat_with(agent.unwrap_or_else(default_provider), window, cx);
+                        // As the user does: a new conversation, the message
+                        // in its composer, Send.
+                        app.open_new_chat(
+                            agent.unwrap_or_else(default_provider),
+                            false,
+                            window,
+                            cx,
+                        );
                         // `SUPERGIT_DEBUG_POLICY=read-only|auto|full-access` (Codex).
                         let policy = std::env::var("SUPERGIT_DEBUG_POLICY")
                             .ok()
@@ -1810,7 +1817,8 @@ impl SuperGitApp {
                                 if let Some(policy) = policy {
                                     chat.set_policy(policy, cx);
                                 }
-                                chat.send_text(prompt, cx)
+                                chat.set_draft(prompt.into(), window, cx);
+                                chat.send(window, cx);
                             });
                         }
                     }
@@ -2633,7 +2641,8 @@ impl SuperGitApp {
 
     /// New (`+`, MOD-n): a new conversation for the selected worktree, with
     /// the agent and the view picked last, both switchable on its screen
-    /// until the first message (a terminal one waits for Start).
+    /// until the first message, which starts the agent (a terminal one
+    /// also starts with Start).
     pub fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_new_chat(default_provider(), false, window, cx);
     }
@@ -2679,7 +2688,7 @@ impl SuperGitApp {
                 if start {
                     chat.start(window, cx);
                 } else {
-                    chat.offer_choices(cx);
+                    chat.focus(window, cx);
                 }
             });
             cx.notify();

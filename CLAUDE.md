@@ -148,7 +148,10 @@ Same protocol as the Agent SDKs and the VS Code extension:
 `Settings::agent_view` (`Chat | Terminal` in Settings and on a new
 conversation's screen)
 decides whether New / Resume open SuperGIT's chat or the agent's own TUI.
-Design notes: docs/EMBEDDED_TERMINAL.md.
+A new conversation's screen (the agent and the view, both switchable)
+sits over the composer in either view: the first message starts the agent
+(a TUI gets it typed in once ready); a terminal one also has Start, which
+launches the TUI with nothing typed in. Design notes: docs/EMBEDDED_TERMINAL.md.
 - Build: needs **Zig 0.17.x** on PATH, nothing else. libghostty-vt's Rust
   bindings come from Uzaaft/libghostty-rs at a pinned git rev (crates.io
   still pins a pre-1.0 Ghostty that needs Zig 0.15). `.cargo/config.toml`
@@ -174,8 +177,9 @@ Design notes: docs/EMBEDDED_TERMINAL.md.
 - Status: Claude Code asks `OSC 7501 ; ?` and then reports working /
   blocked (permission, question) / done; that maps onto `Attention`. Without
   reports (Codex) status comes from output activity. Typed-in text (issue
-  drafts, attached context, `SUPERGIT_DEBUG_CHAT=prompt:`) waits until the
-  TUI has drawn and gone quiet.
+  drafts, attached context, the first message from the composer,
+  `SUPERGIT_DEBUG_CHAT=prompt:`) waits until the TUI has drawn and gone
+  quiet.
 - Keys: GPUI runs bindings before key listeners, so the `Terminal` key
   context binds `NoAction` to Tab/Shift-Tab (and on Linux the app's `ctrl-`
   shortcuts) to release them to the program; `cmd-c`/`cmd-v`/`cmd-a`
