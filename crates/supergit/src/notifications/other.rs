@@ -4,7 +4,7 @@
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::App;
 
-use super::Target;
+use super::{Message, Target};
 
 pub fn init(_cx: &mut App) -> UnboundedReceiver<Target> {
     let (sender, receiver) = unbounded();
@@ -17,4 +17,4 @@ pub fn request_permission(_cx: &App) -> anyhow::Result<()> {
     anyhow::bail!("Notifications are not supported on this platform")
 }
 
-pub fn deliver(_target: &Target, _revision: u64, _title: &str, _body: &str, _cx: &App) {}
+pub fn deliver(_target: &Target, _revision: u64, _message: &Message, _cx: &App) {}

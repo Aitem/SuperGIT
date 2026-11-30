@@ -8,7 +8,7 @@ use objc2::{ClassType, define_class, msg_send, rc::Retained, runtime::ProtocolOb
 use objc2_foundation::{NSBundle, NSObject, NSObjectProtocol, NSString};
 use objc2_user_notifications::*;
 
-use super::Target;
+use super::{Message, Target};
 
 static ACTIVATIONS: OnceLock<UnboundedSender<Target>> = OnceLock::new();
 
@@ -108,7 +108,7 @@ pub fn request_permission(cx: &App) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn deliver(target: &Target, revision: u64, title: &str, body: &str, cx: &App) {
+pub fn deliver(target: &Target, revision: u64, message: &Message, cx: &App) {
     let Some(center) = &cx.global::<Service>().center else {
         return;
     };
@@ -116,8 +116,9 @@ pub fn deliver(target: &Target, revision: u64, title: &str, body: &str, cx: &App
         return;
     };
     let content = UNMutableNotificationContent::new();
-    content.setTitle(&NSString::from_str(title));
-    content.setBody(&NSString::from_str(body));
+    content.setTitle(&NSString::from_str(&message.title));
+    content.setSubtitle(&NSString::from_str(&message.subtitle));
+    content.setBody(&NSString::from_str(&message.body));
     content.setThreadIdentifier(&NSString::from_str(&format!(
         "{}:{}:{}",
         target.repository.display(),

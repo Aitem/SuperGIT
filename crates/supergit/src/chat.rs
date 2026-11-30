@@ -43,6 +43,7 @@ use sg_codex::{CodexFold, CodexProcess, CollaborationMode, Policy};
 
 mod activity;
 mod look;
+pub mod notice;
 mod questions;
 mod terminal_mode;
 mod timeline;
