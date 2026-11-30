@@ -592,6 +592,10 @@ never commit, push or create worktrees there without asking.
   everywhere (`icons::agent_icon`, SVGs in `assets/agents`), never glyphs.
 - **Diffs**: gpui-kit's `Diff` with its `syntect` feature (syntax colors;
   `syntax::parse_patch` names languages its detector misses, e.g. Clojure).
+  Every diff beside a file list (Changes, a commit, a PR's Files) is
+  `render_review_changes`: the diff's bar across list and diff, its first
+  button shows or hides the list (`changes_files_open`,
+  `commit_files_open`, `pull_files_open`; a commit's starts hidden).
   Unified/Split and "show with difftastic" live in `settings.json`
   (`diff_layout`, `difftastic`) and the toolbar above each diff. The
   difftastic view needs `difft` on PATH (`DFT_UNSTABLE=yes --display json`);

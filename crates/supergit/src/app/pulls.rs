@@ -152,7 +152,7 @@ pub(super) struct Pulls {
     diff_shown: Option<(u64, String)>,
     pub(super) files_filter: Entity<InputState>,
     pub(super) files_collapsed: HashSet<String>,
-    files_layout: Entity<ResizableState>,
+    pub(super) files_layout: Entity<ResizableState>,
     /// A review thread's file and line to show once the diff is ready.
     pending_jump: Option<inline_review::ThreadJump>,
     expanded_diff_threads: HashSet<String>,
@@ -2253,36 +2253,16 @@ impl SuperGitApp {
             None => div().into_any_element(),
             Some(patch) if patch.trim().is_empty() => muted("No changes"),
             Some(_) if !shown => muted("Loading the diff…"),
-            Some(_) => {
-                let files: Vec<FileChange> = self
-                    .pulls
+            Some(_) => self.render_review_changes(FileList::Pull, width, cx, |this, cx| {
+                this.pulls
                     .diff
                     .read(cx)
                     .files()
                     .iter()
-                    .filter(|file| !self.hide_pr_file(file.path().as_ref()))
+                    .filter(|file| !this.hide_pr_file(file.path().as_ref()))
                     .map(commit_file)
-                    .collect();
-                let list_max = (width - 180.).clamp(140., 600.);
-                h_resizable("pr-files-layout")
-                    .with_state(&self.pulls.files_layout)
-                    .on_resize(cx.listener(|this, state, _, cx| {
-                        this.remember_layout(LayoutPanel::CommitFiles, state, cx)
-                    }))
-                    .child(
-                        resizable_panel()
-                            .size(px(self.repository_view().commit_files_width.min(list_max)))
-                            .size_range(px(140.)..px(list_max))
-                            .fixed()
-                            .child(self.render_file_list(FileList::Pull, &files, theme, cx)),
-                    )
-                    .child(
-                        resizable_panel()
-                            .size_range(px(180.)..Pixels::MAX)
-                            .child(elastic(self.render_review_diff(FileList::Pull, cx))),
-                    )
-                    .into_any_element()
-            }
+                    .collect()
+            }),
         };
         v_flex()
             .size_full()
