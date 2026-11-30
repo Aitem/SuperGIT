@@ -119,6 +119,12 @@ Never a blank area, never a dead end.
 - Cut user-visible text by `chars()`, never by byte index (CLAUDE.md).
 - The full value sits in a tooltip when truncation hides it (the
   worktree's path on the header title).
+- Text worth taking elsewhere is selectable, so it can be copied:
+  commands, code, paths, branch names, SHAs, URLs, error messages.
+  Commands and code blocks also get a Copy button that confirms
+  ("Copied"). A tooltip is no place for them: it cannot be selected.
+  How: CLAUDE.md "Copyable text" (`SelectableLabel`, `CopyButton`,
+  `TextView::selectable`, AppKit `setSelectable`).
 
 ## 9. Verify before saying done
 
@@ -143,6 +149,8 @@ Paste it into the review and answer each line:
 - [ ] Text ≥ 4.5:1, marks ≥ 3:1; color never the only signal
 - [ ] Empty / loading / error / stale / disabled states designed
 - [ ] Long names truncate (full value in a tooltip)
+- [ ] Commands, code, paths, errors are selectable; commands and code
+      have a Copy button
 - [ ] Screenshots: narrow + wide, light + dark
 
 ## Sources

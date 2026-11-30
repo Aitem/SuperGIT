@@ -6307,6 +6307,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sg_radio"
+version = "0.4.1"
+dependencies = [
+ "anyhow",
+ "futures",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sg_terminal"
 version = "0.4.1"
 dependencies = [
@@ -6621,6 +6631,7 @@ dependencies = [
  "sg_codex",
  "sg_git",
  "sg_github",
+ "sg_radio",
  "sg_terminal",
  "sha2 0.10.9",
  "syntect",

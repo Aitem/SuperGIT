@@ -1,5 +1,6 @@
 //! A selectable label with styled parts (drag, double click, `cmd-c`):
-//! gpui-base's `SelectableText` lays out plain text only.
+//! gpui-base's `SelectableText` lays out plain text only. And a "Copy"
+//! button for text worth taking elsewhere (commands, paths).
 //!
 //! The text is laid out whole: an ellipsis would change what is laid out
 //! and switch selection off, so a container clips it instead.
@@ -140,4 +141,69 @@ fn paint_selection(layout: &TextLayout, range: Range<usize>, color: Hsla, window
     // One line: the label never wraps.
     let quad = Bounds::from_corners(start, point(end.x, end.y + layout.line_height()));
     window.paint_quad(fill(quad, color));
+}
+
+/// A "Copy" button beside text the user takes elsewhere (a command to run,
+/// a path): it puts `value` on the clipboard and says "Copied" for two
+/// seconds. The text itself stays selectable too.
+#[derive(IntoElement)]
+pub struct CopyButton {
+    id: ElementId,
+    value: SharedString,
+    tooltip: SharedString,
+}
+
+impl CopyButton {
+    /// `tooltip` says what is copied ("Copy the install command").
+    pub fn new(
+        id: impl Into<ElementId>,
+        value: impl Into<SharedString>,
+        tooltip: impl Into<SharedString>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            value: value.into(),
+            tooltip: tooltip.into(),
+        }
+    }
+}
+
+impl RenderOnce for CopyButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::Sizable as _;
+        use gpui_kit::component::button::Button;
+        let copied = window.use_keyed_state(self.id.clone(), cx, |_, _| false);
+        let done = *copied.read(cx);
+        let value = self.value;
+        Button::new(self.id)
+            .small()
+            .outline()
+            .icon(if done {
+                IconName::Check
+            } else {
+                IconName::Copy
+            })
+            .label(if done { "Copied" } else { "Copy" })
+            .tooltip(self.tooltip)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(value.to_string()));
+                copied.update(cx, |copied, cx| {
+                    *copied = true;
+                    cx.notify();
+                });
+                let copied = copied.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(2))
+                        .await;
+                    copied.update(cx, |copied, cx| {
+                        *copied = false;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            })
+    }
 }

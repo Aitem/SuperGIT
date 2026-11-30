@@ -1,9 +1,9 @@
 //! Settings in a window of their own, opened with ⌘, (SuperGIT ▸
 //! Settings…) from any window. There is one: ⌘, again brings it forward,
 //! ⌘W or Esc closes it. Pages: General, Agents, Notifications, Diffs,
-//! Repository. Values are saved as they change (`settings.json`; a
-//! repository's cleanup in its view), the initial prompt when its field
-//! loses focus or the window closes.
+//! Repository, Radio. Values are saved as they change (`settings.json`; a
+//! repository's cleanup in its view), the initial prompt and the radio's
+//! links when their field loses focus or the window closes.
 //!
 //! macOS draws it with AppKit (`native`): a preferences window with the
 //! pages in its toolbar and the system's controls. Elsewhere GPUI draws the
@@ -32,15 +32,17 @@ pub(crate) enum Page {
     Notifications,
     Diffs,
     Repository,
+    Radio,
 }
 
 impl Page {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Agents,
         Self::Notifications,
         Self::Diffs,
         Self::Repository,
+        Self::Radio,
     ];
 
     fn label(self) -> &'static str {
@@ -50,6 +52,7 @@ impl Page {
             Self::Notifications => "Notifications",
             Self::Diffs => "Diffs",
             Self::Repository => "Repository",
+            Self::Radio => "Radio",
         }
     }
 
@@ -73,6 +76,11 @@ pub(crate) fn open(
     focus: bool,
     cx: &mut App,
 ) -> Option<AnyWindowHandle> {
+    // The Radio page says whether mpv and yt-dlp are there.
+    if let Some(app) = app.upgrade() {
+        let radio = app.read(cx).radio.radio.clone();
+        radio.update(cx, |radio, cx| radio.find_missing_tools(cx));
+    }
     #[cfg(target_os = "macos")]
     {
         native::open(app, page, focus, cx);
@@ -97,6 +105,44 @@ fn save_prompt(text: &str) {
     }
     settings.initial_prompt = (text != crate::initial_prompt::DEFAULT).then(|| text.to_string());
     crate::settings::save(&settings);
+}
+
+/// The radio's links as edited (one per line), saved and handed to the
+/// radio.
+fn save_radio_links(text: &str, app: &Entity<SuperGitApp>, cx: &mut App) {
+    let links = sg_radio::links(text);
+    let mut settings = crate::settings::load();
+    if settings.radio_links != links {
+        settings.radio_links = links.clone();
+        crate::settings::save(&settings);
+    }
+    let radio = app.read(cx).radio.radio.clone();
+    radio.update(cx, |radio, cx| radio.set_links(links, cx));
+}
+
+/// The radio's links as the field shows them.
+fn radio_links_text(app: &SuperGitApp, cx: &App) -> String {
+    app.radio.radio.read(cx).links().join("\n")
+}
+
+/// Whether the radio can play: mpv and yt-dlp, found or not.
+fn radio_tools_status(app: &SuperGitApp, cx: &App) -> String {
+    let radio = app.radio.radio.read(cx);
+    match radio.tools() {
+        None => "Looking for mpv and yt-dlp…".to_string(),
+        Some(tools) => match (&tools.mpv, &tools.ytdlp) {
+            (Ok(mpv), Ok(ytdlp)) => format!(
+                "mpv {} plays the sound, yt-dlp {} reads the links.",
+                mpv.version, ytdlp.version
+            ),
+            _ => format!(
+                "The radio needs {}: install with `{}`, then reopen Settings or click \
+                 Check Again in the radio's panel.",
+                tools.missing().join(" and "),
+                tools.install_hint().unwrap_or_default()
+            ),
+        },
+    }
 }
 
 /// The sound for agents that need the user (`needs_you`) or finished; a
