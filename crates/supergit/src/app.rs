@@ -94,7 +94,9 @@ actions!(
         CleanUpWorktree,
         UpdateBase,
         CheckForUpdates,
-        ReviewBack
+        ReviewBack,
+        /// `MOD-enter` in an issue's comment or description: send it.
+        SubmitText
     ]
 );
 
@@ -3325,7 +3327,7 @@ impl SuperGitApp {
                 self.render_pulls(info, width, cx)
             }
             ReviewTab::Issues => {
-                self.ensure_issues(cx);
+                self.ensure_issues(window, cx);
                 self.render_issues(info, cx)
             }
         }

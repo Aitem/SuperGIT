@@ -227,6 +227,13 @@ fn main() -> Result<()> {
             KeyBinding::new(shortcut!(","), app::OpenSettings, None),
             KeyBinding::new(shortcut!("shift-a"), app::AskAgent, None),
             KeyBinding::new(app::BACK_KEYS, app::ReviewBack, None),
+            // Before the field's own `MOD-enter` (a line break): later
+            // bindings win at the same depth.
+            KeyBinding::new(
+                shortcut!("enter"),
+                app::SubmitText,
+                Some("IssueText > Input"),
+            ),
             KeyBinding::new("up", app::SwitcherPrevious, Some("Switcher")),
             KeyBinding::new("down", app::SwitcherNext, Some("Switcher")),
             KeyBinding::new("escape", app::CloseSwitcher, Some("Switcher")),

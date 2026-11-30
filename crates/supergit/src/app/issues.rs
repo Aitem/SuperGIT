@@ -1,7 +1,8 @@
 //! The Issues tab: the repository's open and recently closed issues (or the
 //! selected worktree's own), searchable; a click opens one in the list's
 //! place (`drill`): its description, labels, comments and the pull requests
-//! that close it.
+//! that close it. `edit` changes it: title, description, assignees,
+//! labels, milestone, type, state, and comments.
 //!
 //! An issue belongs to a worktree when its branch names it (`issue/42-…`,
 //! as "New worktree from issue" names them) or when it was linked by hand
@@ -11,10 +12,12 @@
 use std::time::Instant;
 
 use gpui_kit::component::text::TextView;
-use sg_github::{ClosingPr, IssueDetails, IssueLabel, IssueState, IssueSummary};
+use sg_github::{ClosingPr, IssueDetails, IssueState, IssueSummary};
 
 use super::pulls::{ago, comment_card, pr_number_query, searchable, visible_markdown};
 use super::*;
+
+mod edit;
 
 /// The repository's list: open issues and those closed lately.
 const LIST_REFRESH: Duration = Duration::from_secs(60);
@@ -69,6 +72,7 @@ pub(super) struct Issues {
     /// The opened issue; back to the top when another one opens.
     details_scroll: ScrollHandle,
     shown: Option<u64>,
+    edit: edit::IssueEdits,
     _subscription: Subscription,
 }
 
@@ -103,6 +107,7 @@ impl Issues {
             list_scroll: ScrollHandle::new(),
             details_scroll: ScrollHandle::new(),
             shown: None,
+            edit: edit::IssueEdits::default(),
             _subscription: subscription,
         }
     }
@@ -122,6 +127,7 @@ impl Issues {
         self.details.clear();
         self.details_task = None;
         self.shown = None;
+        self.edit = edit::IssueEdits::default();
     }
 
     /// Refresh: everything shown is asked for again, the old data stays
@@ -133,6 +139,7 @@ impl Issues {
         for loaded in self.details.values_mut() {
             loaded.at = None;
         }
+        self.edit.invalidate();
     }
 
     /// Open issues, for the rail's label; `None` before the list loads.
@@ -378,7 +385,7 @@ impl SuperGitApp {
     /// list, the worktree's linked issues, GitHub search results, the
     /// opened issue. Cheap when nothing is due; called on every render of
     /// the tab.
-    pub(super) fn ensure_issues(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ensure_issues(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab != ReviewTab::Issues {
             return;
         }
@@ -436,8 +443,11 @@ impl SuperGitApp {
         if let Some(number) = opened {
             let listed = self.listed_issue(&info, number);
             let open = listed.is_none_or(|issue| issue.state.is_open());
-            self.ensure_issue_details(root, number, open, cx);
+            self.ensure_issue_details(root.clone(), number, open, cx);
+            #[cfg(feature = "screenshot")]
+            self.debug_issue_edit_once(number, cx);
         }
+        self.ensure_issue_editing(root, opened, window, cx);
     }
 
     fn fetch_issue_list(&mut self, root: PathBuf, cx: &mut Context<Self>) {
@@ -620,7 +630,8 @@ impl SuperGitApp {
             .details_task
             .as_ref()
             .is_some_and(|(n, _)| *n == number);
-        if fresh || running {
+        // A change's answer is the fresher one.
+        if fresh || running || self.issues.edit.changing(number) {
             return;
         }
         self.load_issue_details(root, number, cx);
@@ -1204,9 +1215,11 @@ impl SuperGitApp {
                 },
             )
             .when_some(details, |el, details| {
-                el.child(render_issue_description(details, theme))
+                el.child(self.render_issue_fields(details, theme))
+                    .child(self.render_issue_description(details, theme, cx))
                     .children(self.render_closing_prs(details, theme, cx))
                     .child(self.render_issue_comments(details, theme, cx))
+                    .children(self.render_issue_composer(details, theme, cx))
             });
         div()
             .relative()
@@ -1273,20 +1286,6 @@ impl SuperGitApp {
             ))
             .when_some(issue.updated_at, |el, updated| {
                 el.child(format!("updated {}", ago(Some(updated))))
-            })
-            .when(!issue.assignees.is_empty(), |el| {
-                el.child(format!(
-                    "assigned to {}",
-                    issue
-                        .assignees
-                        .iter()
-                        .map(|a| format!("@{a}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ))
-            })
-            .when_some(issue.milestone.clone(), |el, milestone| {
-                el.child(format!("milestone {milestone}"))
             });
         // None while this worktree works on it.
         let worktree_button = match elsewhere {
@@ -1345,24 +1344,9 @@ impl SuperGitApp {
                             .text_color(color)
                             .child(issue.state.label()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("{} #{}", issue.title, issue.number)),
-                    ),
+                    .child(self.render_issue_title(issue, details, cx)),
             )
             .child(meta)
-            .when(!issue.labels.is_empty(), |el| {
-                el.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(issue.labels.iter().map(|label| label_chip(label, theme))),
-                )
-            })
             .child(
                 h_flex()
                     .flex_wrap()
@@ -1420,8 +1404,11 @@ impl SuperGitApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_issue_link(path.clone(), number, !linked, false, cx)
                             })),
-                    ),
+                    )
+                    // Last: it shows before the issue loads and stays put.
+                    .child(self.render_issue_state_button(issue, details, cx)),
             )
+            .children(self.render_issue_header_error(number, theme))
             .into_any_element()
     }
 
@@ -1560,14 +1547,19 @@ fn issue_list_row(
         )
 }
 
+/// A label's color from GitHub's six hex digits.
+fn label_color(hex: &str, theme: &gpui_kit::component::Theme) -> Hsla {
+    u32::from_str_radix(hex, 16)
+        .ok()
+        .filter(|_| hex.len() == 6)
+        .map(|hex| Hsla::from(gpui_kit::rgb(hex)))
+        .unwrap_or(theme.muted_foreground)
+}
+
 /// A label as GitHub colors it: a dot of its color beside its name (the
 /// name carries it; the color alone is no signal).
-fn label_chip(label: &IssueLabel, theme: &gpui_kit::component::Theme) -> AnyElement {
-    let dot = u32::from_str_radix(&label.color, 16)
-        .ok()
-        .filter(|_| label.color.len() == 6)
-        .map(|hex| Hsla::from(gpui_kit::rgb(hex)))
-        .unwrap_or(theme.muted_foreground);
+fn label_chip(name: &str, color: &str, theme: &gpui_kit::component::Theme) -> AnyElement {
+    let dot = label_color(color, theme);
     h_flex()
         .flex_none()
         .gap_1()
@@ -1577,7 +1569,7 @@ fn label_chip(label: &IssueLabel, theme: &gpui_kit::component::Theme) -> AnyElem
         .border_color(theme.border)
         .text_xs()
         .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
-        .child(label.name.clone())
+        .child(name.to_string())
         .into_any_element()
 }
 
@@ -1611,33 +1603,21 @@ fn closing_pr_row(
         .into_any_element()
 }
 
-fn render_issue_description(
-    details: &IssueDetails,
-    theme: &gpui_kit::component::Theme,
-) -> AnyElement {
+/// The description as markdown (`edit` puts it under its heading).
+fn render_issue_body(details: &IssueDetails, theme: &gpui_kit::component::Theme) -> AnyElement {
     let body = visible_markdown(&details.body);
-    v_flex()
-        .flex_none()
-        .px_4()
-        .py_3()
-        .gap_1()
-        .text_sm()
-        .border_b_1()
-        .border_color(theme.border)
-        .child(if body.is_empty() {
-            div()
-                .text_color(theme.muted_foreground)
-                .child("No description")
-                .into_any_element()
-        } else {
-            TextView::markdown(
-                SharedString::from(format!("issue-{}-body", details.issue.number)),
-                body,
-            )
-            .selectable(true)
-            .into_any_element()
-        })
-        .into_any_element()
+    if body.is_empty() {
+        return div()
+            .text_color(theme.muted_foreground)
+            .child("No description")
+            .into_any_element();
+    }
+    TextView::markdown(
+        SharedString::from(format!("issue-{}-body", details.issue.number)),
+        body,
+    )
+    .selectable(true)
+    .into_any_element()
 }
 
 #[cfg(test)]

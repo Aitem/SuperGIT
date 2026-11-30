@@ -414,6 +414,7 @@ mod tests {
                 state: sg_github::PrState::Draft,
                 url: "https://github.com/demo/harbor/pull/43".into(),
             }],
+            editing: Default::default(),
         };
         let attachment = issue_attachment("/repo/status".into(), &details);
         assert_eq!(attachment.path, "#42 Статус не обновляется");
