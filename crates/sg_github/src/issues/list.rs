@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
+use super::edit::{EDITING_FIELDS, IssueEditing, RawEditing};
 use crate::details::{Login, Nodes, RawComment, login, time};
 use crate::{Comment, PrState, gh};
 
@@ -86,6 +87,8 @@ pub struct IssueDetails {
     /// The latest comments (at most 100); `issue.comments` counts them all.
     pub comments: Vec<Comment>,
     pub closing_prs: Vec<ClosingPr>,
+    /// Ids and permissions for changing it.
+    pub editing: IssueEditing,
 }
 
 const ISSUE_FIELDS: &str = "number title state stateReason url createdAt updatedAt closedAt
@@ -131,26 +134,36 @@ fn number_query() -> String {
     )
 }
 
-fn details_query() -> String {
+/// An issue in depth (`RawDetails`): what the details query asks for and
+/// every change answers with.
+pub(super) fn details_selection() -> String {
     format!(
-        "query($owner: String!, $name: String!, $number: Int!) {{
-  repository(owner: $owner, name: $name) {{
-    issue(number: $number) {{
-      {ISSUE_FIELDS}
+        "{ISSUE_FIELDS}
       body
       latest: comments(last: 100) {{ nodes {{ author {{ login }} body createdAt url }} }}
       closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {{
         nodes {{ number title state isDraft url }}
       }}
+      {EDITING_FIELDS}"
+    )
+}
+
+fn details_query() -> String {
+    format!(
+        "query($owner: String!, $name: String!, $number: Int!) {{
+  repository(owner: $owner, name: $name) {{
+    issue(number: $number) {{
+      {}
     }}
   }}
-}}"
+}}",
+        details_selection()
     )
 }
 
 /// `gh api graphql` in the repository, `{owner}`/`{repo}` filled in by `gh`
 /// (in `-F` values, also inside a longer string).
-fn graphql(repo: &Path, query: &str, fields: &[String]) -> Result<Vec<u8>> {
+pub(super) fn graphql(repo: &Path, query: &str, fields: &[String]) -> Result<Vec<u8>> {
     let mut args = vec!["api".to_string(), "graphql".into()];
     for field in fields {
         args.extend(["-F".into(), field.clone()]);
@@ -161,7 +174,7 @@ fn graphql(repo: &Path, query: &str, fields: &[String]) -> Result<Vec<u8>> {
 
 const REPOSITORY_FIELDS: [&str; 2] = ["owner={owner}", "name={repo}"];
 
-fn repository_fields(more: impl IntoIterator<Item = String>) -> Vec<String> {
+pub(super) fn repository_fields(more: impl IntoIterator<Item = String>) -> Vec<String> {
     REPOSITORY_FIELDS
         .iter()
         .map(|field| field.to_string())
@@ -238,8 +251,8 @@ pub fn issue_details(repo: &Path, number: u64) -> Result<IssueDetails> {
 // ---- parsing ---------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct Response<T> {
-    data: Option<T>,
+pub(super) struct Response<T> {
+    pub(super) data: Option<T>,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +337,8 @@ struct RawDetails {
     latest: Nodes<RawComment>,
     #[serde(default)]
     closed_by_pull_requests_references: Nodes<RawClosingPr>,
+    #[serde(flatten)]
+    editing: RawEditing,
 }
 
 #[derive(Deserialize)]
@@ -414,7 +429,18 @@ fn parse_details(json: &[u8]) -> Result<IssueDetails> {
     else {
         bail!("GitHub returned no issue");
     };
-    Ok(IssueDetails {
+    Ok(details_from_raw(raw))
+}
+
+/// An issue in depth as a mutation's payload holds it.
+pub(super) fn parse_raw_details(issue: serde_json::Value) -> Result<IssueDetails> {
+    let raw: RawDetails =
+        serde_json::from_value(issue).context("Invalid issue data from GitHub")?;
+    Ok(details_from_raw(raw))
+}
+
+fn details_from_raw(raw: RawDetails) -> IssueDetails {
+    IssueDetails {
         body: raw.body,
         comments: raw
             .latest
@@ -438,8 +464,9 @@ fn parse_details(json: &[u8]) -> Result<IssueDetails> {
                 url: pr.url,
             })
             .collect(),
+        editing: raw.editing.into_editing(),
         issue: raw.issue.into_summary(),
-    })
+    }
 }
 
 #[cfg(test)]

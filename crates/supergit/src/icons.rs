@@ -94,7 +94,9 @@ gpui_kit::assets::icon_assets!(
         GitCommitVertical,
         // The right rail's Pull requests and Issues.
         GitPullRequest,
-        CircleDot
+        CircleDot,
+        // Renaming an issue.
+        Pencil
     ]
 );
 
@@ -181,6 +183,8 @@ mod tests {
             // An opened pull request's or issue's bar.
             IconName::ChevronLeft,
             IconName::ChevronUp,
+            // Renaming an issue.
+            IconName::Pencil,
         ] {
             let path = icon.path();
             assert!(

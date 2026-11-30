@@ -490,8 +490,9 @@ fn parse_timestamp(value: &str) -> Option<std::time::SystemTime> {
 
 mod issues;
 pub use issues::{
-    ClosingPr, Issue, IssueDetails, IssueLabel, IssueReference, IssueState, IssueSummary,
-    find_issue, issue_details, list_issues, search_issues, view_issue,
+    Choice, CloseReason, ClosingPr, Issue, IssueChange, IssueDetails, IssueEditing, IssueLabel,
+    IssueOptions, IssuePermissions, IssueReference, IssueState, IssueSummary, StateChange,
+    change_issue, find_issue, issue_details, issue_options, list_issues, search_issues, view_issue,
 };
 
 /// Recognize canonical GitHub remotes without guessing a repository namespace.

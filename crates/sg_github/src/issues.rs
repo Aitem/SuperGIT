@@ -8,8 +8,13 @@ use serde::Deserialize;
 
 use crate::{gh, repository_identity};
 
+mod edit;
 mod list;
 
+pub use edit::{
+    Choice, CloseReason, IssueChange, IssueEditing, IssueOptions, IssuePermissions, StateChange,
+    change_issue, issue_options,
+};
 pub use list::{
     ClosingPr, IssueDetails, IssueLabel, IssueState, IssueSummary, find_issue, issue_details,
     list_issues, search_issues,

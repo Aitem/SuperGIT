@@ -404,7 +404,8 @@ screenshot window only renders at startup and for the shot itself: anything
 loaded from `render` (the PR tab's `ensure_pulls`) must be due by the first
 frame, so these switches take effect before it. `SUPERGIT_DEBUG_ISSUE=<number>`
 (with `SUPERGIT_TAB=issues`) opens that issue, `SUPERGIT_DEBUG_ISSUE_SCROLL=<px>`
-scrolls it and `SUPERGIT_DEBUG_ISSUE_ASK=1` asks the agent about it (header
+scrolls it, `SUPERGIT_DEBUG_ISSUE_EDIT=title|body` opens that editor and
+`SUPERGIT_DEBUG_ISSUE_ASK=1` asks the agent about it (header
 buttons do not take `SUPERGIT_DEBUG_DRAG` clicks in a background window; the
 bar's do). For rich PR data use a shallow
 clone of a public repository (e.g. `git clone --depth 1
@@ -495,6 +496,18 @@ never commit, push or create worktrees there without asking.
   too) attaches it to the worktree's conversation on screen, a new one when
   it has none: `agent_context::issue_attachment` (state, labels,
   assignees, closing PRs, description, the loaded comments; 16 KB).
+  An opened issue can be changed (`app/issues/edit.rs`,
+  `sg_github::change_issue`): title (pencil) and description (Edit) in
+  place, assignees / labels / milestone / type from searchable pickers
+  (gpui-component's `Combobox`, saved when the list closes; labels and
+  assignees add and remove only what was toggled), Close ▾ (completed or
+  not planned) / Reopen, and a comment field under the comments (Comment,
+  or Close / Reopen with comment; `MOD-enter` sends, via the `IssueText`
+  key context). Every change is one GraphQL mutation that answers with
+  the issue in depth; the viewer's `viewerCan…` permissions disable what
+  GitHub would refuse. The choices (`issue_options`: labels, assignable
+  people, open milestones, issue types; first 100 each) load per
+  repository while an issue is open.
 - **A commit's pane** (`app/commit_pane.rs`): the card, then its changes
   (the diff's bar, the file list when `commit_files_open` — toggled by
   the bar's first button, hidden by default — and the diff), scrolling
