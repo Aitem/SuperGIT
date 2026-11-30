@@ -96,7 +96,14 @@ gpui_kit::assets::icon_assets!(
         GitPullRequest,
         CircleDot,
         // Renaming an issue.
-        Pencil
+        Pencil,
+        // The radio: its square (off, playing) and its player.
+        Music,
+        AudioLines,
+        SkipBack,
+        SkipForward,
+        Volume2,
+        VolumeX
     ]
 );
 
@@ -185,6 +192,16 @@ mod tests {
             IconName::ChevronUp,
             // Renaming an issue.
             IconName::Pencil,
+            // The radio.
+            IconName::Music,
+            IconName::AudioLines,
+            IconName::Play,
+            IconName::Pause,
+            IconName::SkipBack,
+            IconName::SkipForward,
+            IconName::Volume2,
+            IconName::VolumeX,
+            IconName::Settings,
         ] {
             let path = icon.path();
             assert!(

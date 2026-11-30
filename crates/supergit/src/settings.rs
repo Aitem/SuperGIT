@@ -119,6 +119,11 @@ pub struct Settings {
     /// The template of the text added to every agent's system prompt
     /// (`initial_prompt`); none: the default, empty: no text.
     pub initial_prompt: Option<String>,
+    /// The radio's playlist: links to YouTube videos, playlists and mixes
+    /// (anything yt-dlp reads), played in this order.
+    pub radio_links: Vec<String>,
+    /// The radio's volume, 0–100; none: `radio::DEFAULT_VOLUME`.
+    pub radio_volume: Option<f64>,
 }
 
 impl Settings {
@@ -150,6 +155,15 @@ impl Settings {
         } else {
             self.sound_completions = stored;
         }
+    }
+
+    /// The radio's volume in effect.
+    pub fn radio_volume(&self) -> f64 {
+        self.radio_volume
+            .filter(|volume| volume.is_finite())
+            .map_or(crate::radio::DEFAULT_VOLUME, |volume| {
+                volume.clamp(0., 100.)
+            })
     }
 
     /// The initial prompt's template in effect.
@@ -237,6 +251,13 @@ mod tests {
         assert_eq!(s.agent_view, AgentView::Chat);
         let s: Settings = serde_json::from_str(r#"{"agent_view":"terminal"}"#).unwrap();
         assert_eq!(s.agent_view, AgentView::Terminal);
+        assert!(s.radio_links.is_empty());
+        assert_eq!(s.radio_volume(), crate::radio::DEFAULT_VOLUME);
+        let s: Settings =
+            serde_json::from_str(r#"{"radio_links":["https://youtu.be/a"],"radio_volume":140}"#)
+                .unwrap();
+        assert_eq!(s.radio_links, ["https://youtu.be/a"]);
+        assert_eq!(s.radio_volume(), 100.);
     }
 
     #[test]

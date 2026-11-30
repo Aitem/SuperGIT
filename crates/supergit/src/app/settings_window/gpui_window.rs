@@ -21,6 +21,7 @@ impl Page {
             Self::Notifications => IconName::Bell,
             Self::Diffs => IconName::FileDiff,
             Self::Repository => IconName::FolderGit2,
+            Self::Radio => IconName::Music,
         }
     }
 
@@ -31,6 +32,7 @@ impl Page {
             Self::Notifications => "Sounds and banners when an agent needs you or finishes",
             Self::Diffs => "Diff layout and difftastic",
             Self::Repository => "Worktree cleanup in the open repository",
+            Self::Radio => "The radio's playlist: YouTube links",
         }
     }
 }
@@ -87,6 +89,11 @@ pub(crate) struct SettingsWindow {
     focus: FocusHandle,
     scroll: ScrollHandle,
     prompt: Entity<TextareaState>,
+    /// The radio's links, one per line.
+    radio_links: Entity<TextareaState>,
+    /// The radio's state drawn last (the Radio page says what is
+    /// installed).
+    radio_revision: Option<u64>,
     /// Why the last change could not be made (banners not allowed).
     problem: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -105,6 +112,16 @@ impl SettingsWindow {
                 .placeholder("No initial prompt: agents get their own instructions only")
                 .default_value(crate::settings::load().initial_prompt().to_string())
         });
+        let links = app
+            .upgrade()
+            .map(|app| super::radio_links_text(app.read(cx), cx))
+            .unwrap_or_default();
+        let radio_links = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 14)
+                .placeholder("https://www.youtube.com/watch?v=…")
+                .default_value(links)
+        });
         let mut subscriptions = vec![
             // The preview follows the text; the template is saved on leaving.
             cx.subscribe(&prompt, |this, _, event: &InputEvent, cx| match event {
@@ -112,12 +129,30 @@ impl SettingsWindow {
                 InputEvent::Blur => this.save_prompt(cx),
                 InputEvent::PressEnter { .. } | InputEvent::Focus => {}
             }),
-            cx.on_release(|this, cx| this.save_prompt(cx)),
+            cx.subscribe(&radio_links, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Blur) {
+                    this.save_radio_links(cx);
+                }
+            }),
+            cx.on_release(|this, cx| {
+                this.save_prompt(cx);
+                this.save_radio_links(cx);
+            }),
         ];
-        // What the pages show (the agent view, diffs, the repository) is the
-        // app's: follow it.
+        // What the pages show (the agent view, diffs, the repository, the
+        // radio) is the app's: follow it.
         if let Some(app) = app.upgrade() {
             subscriptions.push(cx.observe(&app, |_, _, cx| cx.notify()));
+            let radio = app.read(cx).radio.radio.clone();
+            subscriptions.push(cx.observe(&radio, |this, radio, cx| {
+                // Not for the clock.
+                if this.page == Page::Radio
+                    && this.radio_revision.replace(radio.read(cx).revision())
+                        != Some(radio.read(cx).revision())
+                {
+                    cx.notify();
+                }
+            }));
         }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -127,6 +162,8 @@ impl SettingsWindow {
             focus,
             scroll: ScrollHandle::new(),
             prompt,
+            radio_links,
+            radio_revision: None,
             problem: None,
             _subscriptions: subscriptions,
         }
@@ -144,6 +181,13 @@ impl SettingsWindow {
 
     fn save_prompt(&self, cx: &App) {
         super::save_prompt(&self.prompt.read(cx).value());
+    }
+
+    fn save_radio_links(&self, cx: &mut App) {
+        let text = self.radio_links.read(cx).value();
+        if let Some(app) = self.app.upgrade() {
+            super::save_radio_links(&text, &app, cx);
+        }
     }
 
     fn set_prompt(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -660,6 +704,49 @@ impl SettingsWindow {
         page
     }
 
+    fn radio(&self, app: &Entity<SuperGitApp>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let status = super::radio_tools_status(app.read(cx), cx);
+        let playlist = v_flex()
+            .p_3()
+            .gap_2()
+            .child(hint(
+                "One link per line: YouTube videos, playlists or mixes (anything yt-dlp \
+                 reads). They play in this order, the last back to the first.",
+                &theme,
+            ))
+            .child(Textarea::new(&self.radio_links))
+            .into_any_element();
+        vec![
+            group(
+                "Playlist",
+                [playlist],
+                Some("The note in the right rail opens the player."),
+                &theme,
+            ),
+            // Selectable: it may name the command that installs them.
+            group(
+                "Player",
+                [v_flex()
+                    .p_3()
+                    .gap_1()
+                    .child(div().text_sm().child("mpv and yt-dlp"))
+                    .child(
+                        div().text_xs().text_color(theme.muted_foreground).child(
+                            gpui_kit::component::text::TextView::markdown(
+                                "radio-tools-status",
+                                status,
+                            )
+                            .selectable(true),
+                        ),
+                    )
+                    .into_any_element()],
+                None,
+                &theme,
+            ),
+        ]
+    }
+
     fn toolbar(&self, theme: &gpui_kit::component::Theme, cx: &mut Context<Self>) -> Div {
         h_flex()
             .flex_none()
@@ -711,6 +798,7 @@ impl Render for SettingsWindow {
                 Page::Notifications => self.notifications(cx),
                 Page::Diffs => self.diffs(&app, cx),
                 Page::Repository => self.repository(&app, cx),
+                Page::Radio => self.radio(&app, cx),
             },
             None => vec![hint("SuperGIT's window is closed.", &theme)],
         };

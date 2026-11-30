@@ -35,6 +35,10 @@ pub(super) struct State {
     pub difftastic_available: bool,
     pub difftastic_status: String,
     pub repository: Option<Repository>,
+    /// The radio's links, one per line (the field keeps what is typed).
+    pub radio_links: String,
+    /// Whether mpv and yt-dlp are there.
+    pub radio_status: String,
 }
 
 /// The open repository's cleanup.
@@ -68,6 +72,7 @@ pub(super) enum Event {
         branch: String,
         protected: bool,
     },
+    RadioLinks(String),
     Closed,
 }
 
@@ -75,8 +80,8 @@ pub(super) enum Event {
 struct Bridge {
     app: WeakEntity<SuperGitApp>,
     events: UnboundedSender<Event>,
-    /// Follows the app while the window shows.
-    observing: Option<Subscription>,
+    /// Follows the app and its radio while the window shows.
+    observing: Option<[Subscription; 2]>,
     problem: Option<String>,
 }
 
@@ -102,10 +107,19 @@ pub(super) fn open(app: WeakEntity<SuperGitApp>, page: Option<Page>, focus: bool
         });
     }
     let observing = cx.observe(&entity, |_, cx| push(cx));
+    let radio = entity.read(cx).radio.radio.clone();
+    // Not for the clock: only when the radio's state changes.
+    let mut seen = None;
+    let observing_radio = cx.observe(&radio, move |radio, cx| {
+        let revision = radio.read(cx).revision();
+        if seen.replace(revision) != Some(revision) {
+            push(cx);
+        }
+    });
     let bridge = cx.global_mut::<Bridge>();
     bridge.app = app;
     bridge.problem = None;
-    bridge.observing = Some(observing);
+    bridge.observing = Some([observing, observing_radio]);
     let events = bridge.events.clone();
     if let Some(state) = snapshot(cx) {
         appkit::show(&state, page, focus, events);
@@ -182,6 +196,8 @@ fn snapshot(cx: &App) -> Option<State> {
             ),
         },
         repository,
+        radio_links: radio_links_text(app, cx),
+        radio_status: radio_tools_status(app, cx),
     })
 }
 
@@ -223,6 +239,7 @@ fn handle(event: Event, cx: &mut App) {
                 app.toggle_cleanup_protection(&branch, cx);
             }
         }),
+        Event::RadioLinks(text) => save_radio_links(&text, &app, cx),
         Event::Closed => {
             let bridge = cx.global_mut::<Bridge>();
             bridge.observing = None;

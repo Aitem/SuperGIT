@@ -25,6 +25,7 @@ sg_agents.workspace = true
 sg_claude.workspace = true
 sg_codex.workspace = true
 sg_terminal.workspace = true
+sg_radio.workspace = true
 # Release tags against the running version (update checks).
 semver = "1"
 # Downloaded updates against the release's SHA256SUMS.

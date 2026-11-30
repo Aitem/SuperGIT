@@ -17,6 +17,7 @@ sg_agents = { path = "crates/sg_agents" }
 sg_claude = { path = "crates/sg_claude" }
 sg_codex = { path = "crates/sg_codex" }
 sg_terminal = { path = "crates/sg_terminal" }
+sg_radio = { path = "crates/sg_radio" }
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

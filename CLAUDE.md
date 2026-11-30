@@ -64,13 +64,16 @@ crates/
   sg_codex/    native Codex chat: CLI discovery + version check (install.rs),
                `codex app-server` driver (process.rs), fold (conversation.rs),
                item summaries/diffs (tools.rs), rollout discovery (sessions.rs)
+  sg_radio/    the radio: mpv/yt-dlp lookup (tools.rs), links → tracks with
+               yt-dlp (playlist.rs), mpv over its JSON IPC (player.rs)
   supergit/    the app (GPUI): main.rs, app.rs (view), model.rs (background
                loading), launch.rs (terminals/editor/browser), dump.rs,
                screenshot.rs (feature `screenshot`), difft_view.rs (the
                difftastic diff view), syntax.rs (syntect highlight names),
                submodules.rs (submodule rows and diff cards), terminal.rs
                (GPUI terminal view; terminal/theme.rs: app colors for it and
-               for Claude), chat/terminal_mode.rs (a conversation as a TUI)
+               for Claude), chat/terminal_mode.rs (a conversation as a TUI),
+               radio.rs (the radio's state; app/radio.rs draws it)
 docs/ROADMAP.md
 ```
 
@@ -247,6 +250,44 @@ process per conversation (protocol of Codex 0.157; `install::MIN_VERSION`).
 - UI checks: `SUPERGIT_DEBUG_AGENT=codex` with `SUPERGIT_DEBUG_CHAT=…`, and
   `SUPERGIT_DEBUG_POLICY=read-only|auto|full-access` for `prompt:` runs.
 
+## Radio (sg_radio + supergit/src/radio.rs)
+
+Background music from YouTube links: Settings ▸ Radio holds the playlist
+(`settings.json` `radio_links`, one link per line: videos, playlists,
+mixes like `watch?v=…&list=RD…`; `radio_volume`). Needs `mpv` and
+`yt-dlp` (`brew install mpv yt-dlp`; `SUPERGIT_MPV` / `SUPERGIT_YTDLP`
+override the lookup); without them the panel says what to install.
+- One `Radio` entity for the app (`SuperGitApp::radio`): it plays on
+  whatever project is open. Idle until wanted (its panel shows, Play):
+  then it looks for the tools, reads `radio.json` (support dir: the links'
+  listings and the last track; listings older than a week are listed
+  again) and lists the rest with `yt-dlp --flat-playlist -J` (four links
+  at a time, threads of their own).
+- mpv: one process, `--idle --no-video --no-config`, started with the
+  first Play off the main thread. Its IPC connection is a socket pair
+  given as its stdin (`--input-ipc-client=fd://0`): no socket file, and
+  mpv quits when the connection closes (SuperGIT drops the player, exits
+  or crashes). It plays one track at a time (`loadfile ytdl://<url>`,
+  its yt-dlp hook resolves the stream); the radio picks the next when one
+  ends (`end-file eof`), the last back to the first. Failed tracks are
+  skipped for the session; three in a row stop the radio with mpv's
+  logged reason. Positions arrive once a second; the window redraws for
+  them only while the panel shows (`Radio::revision` counts the rest).
+  macOS media keys reach mpv: play/pause act on it, next/previous come
+  back as `client-message` (`keybind NEXT script-message …`).
+- UI (`app/radio.rs`): the right rail's last square (a folder project's
+  rail holds it alone) shows the state while the panel is hidden — a note
+  (off), sound bars (playing), a pause badge, a spinner (opening a track),
+  a warning badge (stopped by an error); hovered, the track. Its panel is
+  `ReviewTab::Radio`: the track, progress (click seeks), Previous /
+  Play-Pause / Next, volume, then the playlist by link (click plays).
+  View ▸ Radio has the same commands.
+- Tests: `cargo test -p sg_radio` (fake `mpv` / `yt-dlp` scripts); real
+  ones, opt-in: `cargo test -p sg_radio --test live -- --ignored --nocapture`.
+  UI checks: `SUPERGIT_DEBUG_RADIO=playing|paused|loading|failed|missing`
+  (screenshot builds) fakes a radio in that state, `SUPERGIT_TAB=radio`
+  opens its panel.
+
 Core crates are UI-agnostic and synchronous; the app runs them on GPUI's
 background executor and applies results on the main thread. Keep it that way:
 no GPUI types in `sg_*` crates.
@@ -374,7 +415,7 @@ SUPERGIT_TAB=changes SUPERGIT_SCREENSHOT=/tmp/ui.png SUPERGIT_SCREENSHOT_DELAY=6
 
 Then read the PNG. Use this to verify every UI change. Screenshot runs open a
 real (unfocused) window — keep them few, the user may be working.
-`SUPERGIT_TAB=history|changes|prs|issues` opens the review panel on that tab;
+`SUPERGIT_TAB=history|changes|prs|issues|radio` opens the review panel on that tab;
 `SUPERGIT_CHANGES_TREE=1` (screenshot builds) shows the Changes list as a tree;
 `SUPERGIT_DEBUG_REBASE=<branch>` (screenshot builds) opens the Rebase dialog;
 `SUPERGIT_DEBUG_COMMIT=<sha prefix>` (screenshot builds) selects that History
@@ -455,6 +496,16 @@ never commit, push or create worktrees there without asking.
   `.tooltip(…)` needs `.tooltip_show_delay(crate::TOOLTIP_DELAY)`.
   Button labels carry no trailing "…", even when they open a dialog;
   menu items keep it (the macOS convention).
+- **Copyable text**: whatever the user may take elsewhere is selectable —
+  commands (install hints, `codex login`), code, paths, branch names,
+  SHAs, URLs, error messages: `selectable::SelectableLabel` (one line, a
+  `TextSelectionHandle` that focuses the window, as the header's title),
+  `TextView::markdown(…).selectable(true)` for longer text, AppKit labels
+  with `setSelectable(true)` (the settings' notes). A command or code
+  block also gets a Copy button: `selectable::CopyButton` ("Copy", then
+  "Copied"), in markdown `Clipboard` via `code_block_actions` (as the
+  chat's code blocks). Tooltips cannot be selected: never let such text
+  live only in a tooltip.
 - **Icons**: gpui-kit embeds only its default icon set; any other
   `IconName` (lucide) draws nothing until it is listed in
   `icons::ExtraIcons` (and in the `icons_used_by_the_app_are_embedded`
@@ -469,7 +520,8 @@ never commit, push or create worktrees there without asking.
   panel and the status bar, full width. While the conversation is hidden
   (`cmd-l`) the Git bar spans the review panel.
 - **Review panel and right rail**: the rail (`render_review_rail`) holds
-  History, Changes, Pull requests and Issues squares (`ReviewTab`); a click shows
+  History, Changes, Pull requests and Issues squares (`ReviewTab`), then
+  the radio's (see Radio); a click shows
   that panel right of the conversation, a click on the shown one hides
   it. `RepositoryView::review_open` / `review_tab` / `review_width`
   (the panel keeps its width when the window resizes; the conversation
@@ -560,7 +612,7 @@ never commit, push or create worktrees there without asking.
 - **Settings** (`app/settings_window.rs`): a window of its own, opened by
   ⌘, / SuperGIT ▸ Settings… from any window (a global `OpenSettings`
   handler; one window, ⌘, again brings it forward), closed by ⌘W or Esc.
-  Pages: General, Agents, Notifications, Diffs, Repository. On macOS it is
+  Pages: General, Agents, Notifications, Diffs, Repository, Radio. On macOS it is
   AppKit's (`settings_window/native/appkit.rs`, objc2): an
   `NSTabViewController` in the toolbar style, each page an `NSGridView`
   of labels and system controls; built once, closing hides it. Controls

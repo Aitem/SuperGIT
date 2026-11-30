@@ -16,6 +16,7 @@ mod launch;
 mod lifecycle;
 mod model;
 mod notifications;
+mod radio;
 mod recent;
 #[cfg(feature = "screenshot")]
 mod screenshot;
@@ -441,6 +442,12 @@ pub(crate) fn set_app_menus(cx: &mut App) {
                 MenuItem::action("Back to List", app::ReviewBack),
                 MenuItem::action("New Agent Conversation", app::NewClaudeChat),
                 MenuItem::separator(),
+                MenuItem::submenu(Menu::new("Radio").items([
+                    MenuItem::action("Show or Hide Radio", app::ToggleRadio),
+                    MenuItem::action("Play or Pause", app::RadioPlayPause),
+                    MenuItem::action("Next Track", app::RadioNextTrack),
+                    MenuItem::action("Previous Track", app::RadioPreviousTrack),
+                ])),
                 MenuItem::submenu(Menu::new("Appearance").items(appearance::menu_items(cx))),
             ]),
             Menu::new("Worktree").items([

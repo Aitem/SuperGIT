@@ -133,7 +133,7 @@ impl SuperGitApp {
         match self.tab {
             ReviewTab::PullRequests => self.close_pr(cx),
             ReviewTab::Issues => self.close_issue(cx),
-            ReviewTab::History | ReviewTab::Changes => {}
+            ReviewTab::History | ReviewTab::Changes | ReviewTab::Radio => {}
         }
     }
 }

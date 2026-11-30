@@ -65,6 +65,8 @@ struct Controls {
     repository_name: Retained<NSTextField>,
     auto_cleanup: Retained<NSButton>,
     branch_list: Retained<NSStackView>,
+    radio_links: Retained<NSTextView>,
+    radio_status: Retained<NSTextField>,
 }
 
 fn send(event: Event) {
@@ -203,9 +205,11 @@ define_class!(
             });
         }
 
+        /// Either text view: saving one that did not change does nothing.
         #[unsafe(method(textDidEndEditing:))]
         fn text_did_end_editing(&self, _notification: &NSNotification) {
             save_prompt();
+            save_radio_links();
         }
     }
 
@@ -215,6 +219,7 @@ define_class!(
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             save_prompt();
+            save_radio_links();
             send(Event::Closed);
         }
     }
@@ -314,20 +319,22 @@ pub(super) fn show(state: &State, page: Option<Page>, focus: bool, events: Unbou
             true
         }
     });
-    let Some((panel, tabs, prompt)) = WINDOW.with_borrow(|window| {
+    let Some((panel, tabs, prompt, radio_links)) = WINDOW.with_borrow(|window| {
         window.as_ref().map(|window| {
             (
                 window.panel.clone(),
                 window.tabs.clone(),
                 window.controls.prompt.clone(),
+                window.controls.radio_links.clone(),
             )
         })
     }) else {
         return;
     };
-    // A window that was closed shows the saved template again.
+    // A window that was closed shows the saved texts again.
     if !panel.isVisible() {
         prompt.setString(&NSString::from_str(&state.initial_prompt));
+        radio_links.setString(&NSString::from_str(&state.radio_links));
     }
     update(state);
     if let Some(ix) = page.and_then(|page| Page::ALL.iter().position(|p| *p == page)) {
@@ -427,6 +434,8 @@ pub(super) fn update(state: &State) {
                 }
             }
         }
+        c.radio_status
+            .setStringValue(&NSString::from_str(&state.radio_status));
         window.state = Some(state.clone());
         show_preview(window);
     });
@@ -483,6 +492,17 @@ fn save_prompt() {
     });
     if let Some(text) = text {
         send(Event::InitialPrompt(text));
+    }
+}
+
+fn save_radio_links() {
+    let text = WINDOW.with_borrow(|window| {
+        window
+            .as_ref()
+            .map(|window| window.controls.radio_links.string().to_string())
+    });
+    if let Some(text) = text {
+        send(Event::RadioLinks(text));
     }
 }
 
@@ -572,6 +592,7 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
         banner
     });
     let problem = NSTextField::wrappingLabelWithString(&NSString::from_str(""), mtm);
+    problem.setSelectable(true);
     problem.setTextColor(Some(&NSColor::systemRedColor()));
     problem.setPreferredMaxLayoutWidth(COLUMN);
     let notifications = grid(
@@ -654,9 +675,37 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
     let no_repository = note("Open a repository to set up its worktree cleanup.", mtm);
     let repository_page = vstack(&[&repository, &no_repository], mtm);
 
+    // Radio.
+    let (links_scroll, radio_links) = text_view(COLUMN, 180., true, mtm);
+    radio_links.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+    let radio_status = note("", mtm);
+    let radio = grid(
+        &[
+            [&label("Playlist:", mtm), &links_scroll],
+            [
+                &empty(mtm),
+                &note(
+                    "One link per line: YouTube videos, playlists or mixes (anything yt-dlp \
+                     reads). They play in this order, the last back to the first. The note \
+                     in the right rail opens the player.",
+                    mtm,
+                ),
+            ],
+            [&label("Player:", mtm), &radio_status],
+        ],
+        mtm,
+    );
+
     let tabs = NSTabViewController::new(mtm);
     tabs.setTabStyle(NSTabViewControllerTabStyle::Toolbar);
-    let contents: [&NSView; 5] = [&general, &agents, &notifications, &diffs, &repository_page];
+    let contents: [&NSView; 6] = [
+        &general,
+        &agents,
+        &notifications,
+        &diffs,
+        &repository_page,
+        &radio,
+    ];
     for (page, content) in Page::ALL.into_iter().zip(contents) {
         let item = NSTabViewItem::tabViewItemWithViewController(&controller(page, content, mtm));
         item.setLabel(&NSString::from_str(page.label()));
@@ -713,6 +762,8 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
             repository_name,
             auto_cleanup,
             branch_list,
+            radio_links,
+            radio_status,
         },
         state: None,
         branches: Vec::new(),
@@ -727,6 +778,7 @@ fn symbol(page: Page) -> &'static str {
         Page::Notifications => "bell.badge",
         Page::Diffs => "plus.forwardslash.minus",
         Page::Repository => "arrow.triangle.branch",
+        Page::Radio => "music.note",
     }
 }
 
@@ -779,9 +831,11 @@ fn label(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
     NSTextField::labelWithString(&NSString::from_str(text), mtm)
 }
 
-/// A small gray note that wraps in the controls' column.
+/// A small gray note that wraps in the controls' column; selectable, as
+/// it may name a command to run (⌘C copies).
 fn note(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
     let note = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    note.setSelectable(true);
     note.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
     )));
