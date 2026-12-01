@@ -146,6 +146,11 @@ pub struct CleanupPolicy {
     pub protected_branches: Vec<String>,
     pub base_branch: Option<String>,
     pub automatic: bool,
+    /// Delete even what would be lost: local changes, submodule work, and
+    /// the branch with commits its base lacks. Only ever asked for by the
+    /// user (never with `automatic`); the main worktree, locked worktrees
+    /// and protected branches stay refused.
+    pub force: bool,
 }
 
 impl Default for CleanupPolicy {
@@ -154,7 +159,31 @@ impl Default for CleanupPolicy {
             protected_branches: vec!["main".into(), "master".into()],
             base_branch: None,
             automatic: false,
+            force: false,
         }
+    }
+}
+
+/// What deleting a worktree would cost, for its preview
+/// ([`cleanup_check`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CleanupCheck {
+    /// Work any deletion of the folder loses (uncommitted changes, work
+    /// only a submodule checkout holds): a normal cleanup refuses it.
+    pub unsaved: Vec<String>,
+    /// Commits of the branch its base lacks: a normal cleanup keeps the
+    /// branch for them, a forced one deletes it.
+    pub unmerged: usize,
+    /// Of those, the commits no remote has either: gone for good when forced.
+    pub unpushed: usize,
+    /// The base the branch is compared with ("main"), when known.
+    pub base: Option<String>,
+}
+
+impl CleanupCheck {
+    /// Nothing at all would be lost, even by a forced cleanup.
+    pub fn is_safe(&self) -> bool {
+        self.unsaved.is_empty() && self.unmerged == 0
     }
 }
 
@@ -304,7 +333,7 @@ fn validate_plan(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<BranchDel
     let status = status(&plan.path)?;
     ensure!(
         status.is_clean(),
-        "Local changes were found; worktree and branch were preserved"
+        "It has uncommitted changes. Nothing was deleted."
     );
     ensure!(
         status.branch.as_deref() == Some(plan.branch.as_str())
@@ -374,9 +403,8 @@ fn safe_deletion_base(
             ["merge-base", "--is-ancestor", &pending.tip, &base_oid]
         )
         .is_ok(),
-        "Branch '{}' was preserved: its commits are not reachable from {}. Squash or rebase merges may need manual review.",
-        pending.branch,
-        pending.base_ref
+        "{} lacks some of its commits (they are not reachable from it). Squash or rebase merges do that: delete the branch if its work is merged.",
+        short_ref(&pending.base_ref)
     );
     Ok(base_oid)
 }
@@ -498,7 +526,165 @@ fn submodule_losses(worktree: &Path, checkouts: &[PathBuf]) -> Result<Vec<String
     Ok(losses)
 }
 
+/// `refs/heads/main` → `main`, `refs/remotes/origin/main` → `origin/main`.
+fn short_ref(reference: &str) -> &str {
+    reference
+        .strip_prefix("refs/heads/")
+        .or_else(|| reference.strip_prefix("refs/remotes/"))
+        .unwrap_or(reference)
+}
+
+fn count(dir: &Path, args: &[&str]) -> Result<usize> {
+    Ok(git(dir, args)?.trim().parse().unwrap_or(0))
+}
+
+/// What deleting the planned worktree would lose, for its preview: the
+/// same checks `cleanup_worktree` makes, plus the branch's unmerged and
+/// unpushed commits (a normal cleanup keeps the branch for those).
+pub fn cleanup_check(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<CleanupCheck> {
+    let mut check = CleanupCheck::default();
+    let changed = status(&plan.path)?.files.len();
+    if changed > 0 {
+        check.unsaved.push(match changed {
+            1 => "1 file with uncommitted changes in the worktree".to_string(),
+            n => format!("{n} files with uncommitted changes in the worktree"),
+        });
+    }
+    check.unsaved.extend(submodule_losses(
+        &plan.path,
+        &submodule_checkouts(&plan.path)?,
+    )?);
+    let tip = plan.tip.as_str();
+    match base_ref(&plan.root, policy) {
+        Ok(base) => {
+            check.unmerged = count(&plan.root, &["rev-list", "--count", tip, "--not", &base])?;
+            if check.unmerged > 0 {
+                check.unpushed = count(
+                    &plan.root,
+                    &["rev-list", "--count", tip, "--not", &base, "--remotes"],
+                )?;
+            }
+            check.base = Some(short_ref(&base).to_string());
+        }
+        // No base to compare with: count what no remote has.
+        Err(_) => {
+            check.unpushed = count(
+                &plan.root,
+                &["rev-list", "--count", tip, "--not", "--remotes"],
+            )?;
+            check.unmerged = check.unpushed;
+        }
+    }
+    Ok(check)
+}
+
+/// The user asked to delete the worktree whatever it holds: still the
+/// previewed worktree and branch (registration and branch history are the
+/// same ones), still not main, locked or protected — but its changes, a
+/// newer tip and unmerged commits no longer stop it.
+fn validate_forced(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Repo> {
+    ensure!(!policy.automatic, "Automatic cleanup is never forced");
+    let repo = verify_repository(&plan.root, &plan.common_dir)?;
+    let worktree = list_worktrees(&repo.root)?
+        .into_iter()
+        .find(|worktree| worktree.path == plan.path)
+        .context("This worktree is no longer registered")?;
+    ensure!(
+        !worktree.is_main && !worktree.is_bare,
+        "The main worktree is protected"
+    );
+    ensure!(worktree.locked.is_none(), "This worktree is locked");
+    ensure!(
+        worktree.branch.as_deref() == Some(plan.branch.as_str()),
+        "The worktree switched to another branch; preview again"
+    );
+    ensure!(
+        worktree_identity(&repo.common_dir, &worktree)?.same_lifecycle(&plan.identity),
+        "The worktree or branch was recreated; preview again"
+    );
+    ensure_unprotected(&repo.root, &plan.branch, policy)?;
+    Ok(repo)
+}
+
+/// Delete a local branch whatever its commits: the branch it was (same
+/// branch history, not recreated), not protected, not checked out
+/// anywhere. Its tip is read now and checked under the ref's lock, so a
+/// commit landing in between makes it fail instead.
+pub fn force_delete_branch(pending: &BranchDeletion, policy: &CleanupPolicy) -> Result<()> {
+    verify_repository(&pending.root, &pending.common_dir)?;
+    let branch_ref = format!("refs/heads/{}", pending.branch);
+    let Ok(tip) = git(
+        &pending.root,
+        ["show-ref", "--verify", "--hash", &branch_ref],
+    ) else {
+        return Ok(());
+    };
+    let tip = tip.trim().to_string();
+    ensure_unprotected(&pending.root, &pending.branch, policy)?;
+    ensure!(
+        !list_worktrees(&pending.root)?
+            .iter()
+            .any(|worktree| worktree.branch.as_deref() == Some(pending.branch.as_str())),
+        "The local branch is still used by another worktree"
+    );
+    ensure!(
+        BranchIdentity::read(&pending.common_dir, &pending.branch)?.file == pending.identity.file,
+        "The local branch was recreated; it was kept"
+    );
+    crate::runner::git_input(
+        &pending.root,
+        &["update-ref", "--no-deref", "--stdin"],
+        &format!("start\ndelete {branch_ref} {tip}\nprepare\ncommit\n"),
+    )?;
+    let _ = git(
+        &pending.root,
+        [
+            "config",
+            "--local",
+            "--remove-section",
+            &format!("branch.{}", pending.branch),
+        ],
+    );
+    Ok(())
+}
+
+/// Remove the worktree with everything in it, then its branch.
+fn cleanup_forced(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<CleanupOutcome> {
+    let repo = validate_forced(plan, policy)?;
+    let tip = git(
+        &repo.root,
+        [
+            "show-ref",
+            "--verify",
+            "--hash",
+            &format!("refs/heads/{}", plan.branch),
+        ],
+    )?
+    .trim()
+    .to_string();
+    let pending = BranchDeletion {
+        root: repo.root.clone(),
+        common_dir: repo.common_dir.clone(),
+        branch: plan.branch.clone(),
+        tip,
+        // Only a later normal retry needs it; a forced one does not.
+        base_ref: base_ref(&repo.root, policy).unwrap_or_default(),
+        identity: BranchIdentity::read(&repo.common_dir, &plan.branch)?,
+    };
+    remove_worktree(&repo.root, &plan.path, true)?;
+    match force_delete_branch(&pending, policy) {
+        Ok(()) => Ok(CleanupOutcome::Complete),
+        Err(error) => Ok(CleanupOutcome::BranchPreserved {
+            pending,
+            error: error.to_string(),
+        }),
+    }
+}
+
 pub fn cleanup_worktree(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<CleanupOutcome> {
+    if policy.force {
+        return cleanup_forced(plan, policy);
+    }
     let pending = validate_plan(plan, policy)?;
     if policy.automatic {
         safe_deletion_base(&pending, policy, Some(&plan.path))?;
@@ -511,12 +697,12 @@ pub fn cleanup_worktree(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Cl
         let losses = submodule_losses(&plan.path, &submodules)?;
         ensure!(
             losses.is_empty(),
-            "Submodules hold work that would be lost ({}); worktree and branch were preserved",
+            "Its submodules hold work that would be lost: {}. Nothing was deleted.",
             losses.join("; ")
         );
         ensure!(
             status(&plan.path)?.is_clean(),
-            "Local changes were found; worktree and branch were preserved"
+            "It has uncommitted changes. Nothing was deleted."
         );
     }
     remove_worktree(&plan.root, &plan.path, !submodules.is_empty())?;

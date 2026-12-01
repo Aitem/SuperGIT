@@ -418,6 +418,9 @@ real (unfocused) window — keep them few, the user may be working.
 `SUPERGIT_TAB=history|changes|prs|issues|radio` opens the review panel on that tab;
 `SUPERGIT_CHANGES_TREE=1` (screenshot builds) shows the Changes list as a tree;
 `SUPERGIT_DEBUG_REBASE=<branch>` (screenshot builds) opens the Rebase dialog;
+`SUPERGIT_DEBUG_CLEANUP=<branch>` (screenshot builds) opens the Delete preview
+for that branch's worktree, `SUPERGIT_DEBUG_CLEANUP_CONFIRM=delete|anyway`
+presses that button three seconds later (the results dialog);
 `SUPERGIT_DEBUG_COMMIT=<sha prefix>` (screenshot builds) selects that History
 commit two seconds after startup, like a click;
 `SUPERGIT_DEBUG_DRAG=x1,y1,x2,y2` (screenshot builds) drags the mouse between
@@ -690,4 +693,10 @@ never commit, push or create worktrees there without asking.
   with initialized submodules only with `--force`, which deletes their
   repositories (`.git/worktrees/<name>/modules`); `cleanup_worktree` forces
   only after checking every checkout (nested too) has no uncommitted
-  changes, no commits no remote has and no stash.
+  changes, no commits no remote has and no stash. The Delete preview runs
+  `sg_git::cleanup_check` first (local changes, submodule work, the
+  branch's commits its base lacks and those no remote has) and offers
+  Delete anyway (`CleanupPolicy::force`: skips those checks and deletes the
+  branch whatever it holds; never automatic; main, locked and protected
+  stay refused). A kept branch's card offers Delete branch
+  (`sg_git::force_delete_branch`).

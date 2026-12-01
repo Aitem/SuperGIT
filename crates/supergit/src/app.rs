@@ -208,7 +208,7 @@ pub struct SuperGitApp {
     base_update_paths: std::collections::HashSet<PathBuf>,
     cleanup_task: Option<Task<()>>,
     cleanup_paths: std::collections::HashSet<PathBuf>,
-    cleanup_results: Vec<(String, bool)>,
+    cleanup_results: Vec<worktrees::CleanupResult>,
     cleanup_results_open: bool,
     stash_dialog: Option<stashes::StashDialog>,
     stash_handle: FocusHandle,
@@ -1559,6 +1559,8 @@ impl SuperGitApp {
         self.debug_chat_once(cx);
         #[cfg(feature = "screenshot")]
         self.debug_rebase_once(cx);
+        #[cfg(feature = "screenshot")]
+        self.debug_cleanup_once(cx);
         #[cfg(feature = "screenshot")]
         self.debug_commit_once(cx);
         #[cfg(feature = "screenshot")]
@@ -5485,10 +5487,10 @@ impl SuperGitApp {
             .when(!self.cleanup_results.is_empty(), |bar| {
                 bar.child(
                     Button::new("cleanup-details")
-                        .label("Cleanup details")
+                        .label("Deletion details")
                         .xsmall()
                         .ghost()
-                        .tooltip("Show what the last worktree cleanup did, and what failed")
+                        .tooltip("Show what the last worktree deletion did, and what it kept")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.cleanup_results_open = true;
                             this.cleanup_handle.focus(window, cx);
