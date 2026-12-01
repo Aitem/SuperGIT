@@ -315,3 +315,159 @@ fn submodule_work_no_remote_has_keeps_the_worktree() {
     assert!(error.contains("vendor/lib has stashed changes"), "{error}");
     assert!(fixture.task.exists());
 }
+
+fn forced() -> CleanupPolicy {
+    CleanupPolicy {
+        force: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_clean_merged_worktree_checks_safe() {
+    let fixture = Fixture::new();
+    let check = sg_git::cleanup_check(&fixture.plan(), &CleanupPolicy::default()).unwrap();
+    assert!(check.is_safe(), "{check:?}");
+    assert_eq!(check.base.as_deref(), Some("main"));
+}
+
+#[test]
+fn force_removes_a_dirty_worktree_and_its_unmerged_branch() {
+    let fixture = Fixture::new();
+    fixture.commit_task();
+    std::fs::write(fixture.task.join("unsent.txt"), "scratch").unwrap();
+    let plan = fixture.plan();
+
+    let check = sg_git::cleanup_check(&plan, &CleanupPolicy::default()).unwrap();
+    assert_eq!(
+        check.unsaved,
+        ["1 file with uncommitted changes in the worktree"]
+    );
+    assert_eq!((check.unmerged, check.unpushed), (1, 1));
+    assert!(sg_git::cleanup_worktree(&plan, &CleanupPolicy::default()).is_err());
+
+    // A commit after the preview does not stop a forced cleanup either.
+    std::fs::write(fixture.task.join("file.txt"), "more work\n").unwrap();
+    fixture.git(&fixture.task, &["commit", "-qam", "more work"]);
+    let outcome = sg_git::cleanup_worktree(&plan, &forced()).unwrap();
+
+    assert!(matches!(outcome, CleanupOutcome::Complete));
+    assert!(!fixture.task.exists());
+    assert!(!fixture.branch_exists());
+    assert_eq!(sg_git::list_worktrees(&fixture.root).unwrap().len(), 1);
+}
+
+#[test]
+fn force_removes_work_only_a_submodule_holds() {
+    let fixture = with_submodule();
+    let lib = fixture.task.join("vendor/lib");
+    fixture.git(&lib, &["switch", "-q", "-c", "experiment"]);
+    std::fs::write(lib.join("file.txt"), "experiment\n").unwrap();
+    fixture.git(&lib, &["commit", "-qam", "experiment"]);
+    let plan = fixture.plan();
+
+    let check = sg_git::cleanup_check(&plan, &CleanupPolicy::default()).unwrap();
+    assert!(
+        check
+            .unsaved
+            .iter()
+            .any(|loss| loss == "vendor/lib has 1 commit that no remote has"),
+        "{check:?}"
+    );
+    assert!(sg_git::cleanup_worktree(&plan, &CleanupPolicy::default()).is_err());
+
+    let outcome = sg_git::cleanup_worktree(&plan, &forced()).unwrap();
+
+    assert!(matches!(outcome, CleanupOutcome::Complete));
+    assert!(!fixture.task.exists());
+    assert!(!fixture.branch_exists());
+}
+
+#[test]
+fn force_still_refuses_locked_protected_and_automatic_cleanup() {
+    let fixture = Fixture::new();
+    let plan = fixture.plan();
+    let task = fixture.task.to_str().unwrap();
+    fixture.git(&fixture.root, &["worktree", "lock", task]);
+    assert!(sg_git::cleanup_worktree(&plan, &forced()).is_err());
+    fixture.git(&fixture.root, &["worktree", "unlock", task]);
+    let protected = CleanupPolicy {
+        protected_branches: vec!["task".into()],
+        ..forced()
+    };
+    assert!(sg_git::cleanup_worktree(&plan, &protected).is_err());
+    let automatic = CleanupPolicy {
+        automatic: true,
+        ..forced()
+    };
+    assert!(sg_git::cleanup_worktree(&plan, &automatic).is_err());
+    assert!(fixture.task.exists() && fixture.branch_exists());
+}
+
+#[test]
+fn a_kept_branch_can_be_deleted_by_force() {
+    let fixture = Fixture::new();
+    fixture.commit_task();
+    fixture.git(&fixture.root, &["merge", "--squash", "task"]);
+    fixture.git(&fixture.root, &["commit", "-qm", "squashed task"]);
+    let result = sg_git::cleanup_worktree(&fixture.plan(), &CleanupPolicy::default()).unwrap();
+    let CleanupOutcome::BranchPreserved { pending, .. } = result else {
+        panic!("squashed commits keep the branch");
+    };
+    assert!(sg_git::delete_cleanup_branch(&pending, &CleanupPolicy::default()).is_err());
+
+    sg_git::force_delete_branch(&pending, &CleanupPolicy::default()).unwrap();
+
+    assert!(!fixture.branch_exists());
+    // Already gone: nothing to do.
+    sg_git::force_delete_branch(&pending, &CleanupPolicy::default()).unwrap();
+}
+
+#[test]
+fn force_never_deletes_a_recreated_branch() {
+    let fixture = Fixture::new();
+    fixture.commit_task();
+    let result = sg_git::cleanup_worktree(&fixture.plan(), &CleanupPolicy::default()).unwrap();
+    let CleanupOutcome::BranchPreserved { pending, .. } = result else {
+        panic!("unmerged commits keep the branch");
+    };
+    fixture.git(&fixture.root, &["branch", "-D", "task"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fixture.git(&fixture.root, &["branch", "task", "main"]);
+
+    assert!(sg_git::force_delete_branch(&pending, &CleanupPolicy::default()).is_err());
+    assert!(fixture.branch_exists());
+}
+
+#[test]
+fn submodule_commits_the_main_checkout_also_has_are_not_lost() {
+    let fixture = with_submodule();
+    // The main checkout's copy of the submodule gets a commit no remote has…
+    let main_lib = fixture.root.join("vendor/lib");
+    for (key, value) in [("user.name", "Tester"), ("user.email", "test@example.com")] {
+        fixture.git(&main_lib, &["config", key, value]);
+    }
+    fixture.git(&main_lib, &["switch", "-q", "-c", "shared"]);
+    std::fs::write(main_lib.join("file.txt"), "shared\n").unwrap();
+    fixture.git(&main_lib, &["commit", "-qam", "shared"]);
+    // …and the worktree's copy has it too (as `submodule update` fetches a
+    // recorded commit without updating remote-tracking refs).
+    let lib = fixture.task.join("vendor/lib");
+    fixture.git(
+        &lib,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "-q",
+            main_lib.to_str().unwrap(),
+            "shared:shared",
+        ],
+    );
+
+    let check = sg_git::cleanup_check(&fixture.plan(), &CleanupPolicy::default()).unwrap();
+    assert!(check.unsaved.is_empty(), "{check:?}");
+    let outcome = sg_git::cleanup_worktree(&fixture.plan(), &CleanupPolicy::default()).unwrap();
+    assert!(matches!(outcome, CleanupOutcome::Complete));
+    assert!(!fixture.task.exists());
+}

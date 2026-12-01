@@ -38,9 +38,9 @@ pub use cherry_pick::{
     CherryPickAction, CherryPickPlan, CherryPickState, inspect_cherry_pick, run_cherry_pick,
 };
 pub use cleanup::{
-    BranchDeletion, CleanupOutcome, CleanupPlan, CleanupPolicy, WorktreeIdentity,
-    cleanup_base_branch, cleanup_worktree, delete_cleanup_branch, fetch_cleanup_base,
-    worktree_identity,
+    BranchDeletion, CleanupCheck, CleanupOutcome, CleanupPlan, CleanupPolicy, WorktreeIdentity,
+    cleanup_base_branch, cleanup_check, cleanup_worktree, delete_cleanup_branch,
+    fetch_cleanup_base, force_delete_branch, worktree_identity,
 };
 pub use commit::{CommitPreview, commit_staged, preview_commit};
 pub use comparison::{
