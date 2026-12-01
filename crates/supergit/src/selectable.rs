@@ -7,7 +7,9 @@
 
 use std::ops::Range;
 
-use gpui_kit::base::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
+use gpui_kit::base::{
+    TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
+};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
@@ -130,6 +132,36 @@ impl Element for SelectableLabel {
 
 /// The projection painted last frame.
 type Painted = Vec<Option<Range<usize>>>;
+
+/// Ends the window's text-selection drag once the left button is up: one
+/// in every window's root view.
+///
+/// Every press that nothing holds off starts a drag, and gpui-base ends it
+/// when the release bubbles up to the window's root. A control that stops
+/// the release on its way (gpui-component's Combobox and Select open on
+/// release and swallow it, as the issue pickers do) or a release the
+/// window never gets (a window move from a header row: AppKit keeps it)
+/// leaves the drag going, and the pointer goes on selecting text with no
+/// button held. Every release passes the capture phase first; a move
+/// without the button catches a release that never came.
+pub fn release_ends_selection() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, _, window, _| {
+            window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
+                if phase.capture() && event.button == MouseButton::Left {
+                    TextSelection::end(window, cx);
+                }
+            });
+            window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                if phase.capture() && event.pressed_button != Some(MouseButton::Left) {
+                    TextSelection::end(window, cx);
+                }
+            });
+        },
+    )
+    .absolute()
+}
 
 fn paint_selection(layout: &TextLayout, range: Range<usize>, color: Hsla, window: &mut Window) {
     let (Some(start), Some(end)) = (

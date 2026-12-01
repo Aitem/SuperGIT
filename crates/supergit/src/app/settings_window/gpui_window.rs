@@ -809,6 +809,7 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(|_, _: &CloseSettings, window, _| window.remove_window()))
             .bg(theme.background)
             .text_color(theme.foreground)
+            .child(crate::selectable::release_ends_selection())
             .child(
                 TitleBar::new().child(
                     div()

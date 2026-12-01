@@ -5544,6 +5544,7 @@ impl Render for SuperGitApp {
             .on_action(cx.listener(Self::toggle_keep_worktree))
             .on_action(cx.listener(Self::clean_up_worktree))
             .on_action(cx.listener(Self::check_for_updates))
+            .child(crate::selectable::release_ends_selection())
             // With the sidebar shown on macOS, its first row is the title bar.
             .when(!FULL_HEIGHT_PANELS || !self.projects_visible(), |el| {
                 el.child(self.render_title_bar(!self.projects_visible(), window, cx))
