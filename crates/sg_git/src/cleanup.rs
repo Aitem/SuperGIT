@@ -491,32 +491,47 @@ fn submodule_checkouts(dir: &Path) -> Result<Vec<PathBuf>> {
 /// submodule repositories live in its admin directory
 /// (`.git/worktrees/<name>/modules`) and go with it, so anything only they
 /// hold — uncommitted work, commits no remote has, stashes — would be gone.
-fn submodule_losses(worktree: &Path, checkouts: &[PathBuf]) -> Result<Vec<String>> {
+/// A commit the main checkout's copy of the same submodule (`main`: the
+/// main worktree) also has stays there, so it is no loss: that matters
+/// because `submodule update` fetches commits, not remote-tracking refs,
+/// which leaves "on no remote" true for commits every clone has.
+fn submodule_losses(worktree: &Path, main: &Path, checkouts: &[PathBuf]) -> Result<Vec<String>> {
     let mut losses = Vec::new();
     for checkout in checkouts {
-        let name = checkout
-            .strip_prefix(worktree)
-            .unwrap_or(checkout)
-            .display()
-            .to_string();
+        let relative = checkout.strip_prefix(worktree).unwrap_or(checkout);
+        let name = relative.display().to_string();
         let changes = git(checkout, ["status", "--porcelain", "--untracked-files=all"])?;
         if !changes.trim().is_empty() {
             losses.push(format!("{name} has uncommitted changes"));
         }
         let local = git(
             checkout,
-            [
-                "rev-list",
-                "--count",
-                "HEAD",
-                "--branches",
-                "--not",
-                "--remotes",
-            ],
+            ["rev-list", "HEAD", "--branches", "--not", "--remotes"],
         )?;
-        match local.trim() {
-            "0" => {}
-            "1" => losses.push(format!("{name} has 1 commit that no remote has")),
+        let local: Vec<&str> = local.lines().filter(|line| !line.is_empty()).collect();
+        let twin = main.join(relative);
+        let only_here = if local.is_empty() || twin == *checkout || !twin.join(".git").exists() {
+            local.len()
+        } else {
+            let input = local
+                .iter()
+                .map(|oid| format!("{oid}\n"))
+                .collect::<String>();
+            match crate::runner::git_bytes_with_input(
+                &twin,
+                &["cat-file", "--batch-check"],
+                input.into_bytes(),
+            ) {
+                Ok(out) => String::from_utf8_lossy(&out)
+                    .lines()
+                    .filter(|line| line.ends_with(" missing"))
+                    .count(),
+                Err(_) => local.len(),
+            }
+        };
+        match only_here {
+            0 => {}
+            1 => losses.push(format!("{name} has 1 commit that no remote has")),
             n => losses.push(format!("{name} has {n} commits that no remote has")),
         }
         if !git(checkout, ["stash", "list"])?.trim().is_empty() {
@@ -552,6 +567,7 @@ pub fn cleanup_check(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Clean
     }
     check.unsaved.extend(submodule_losses(
         &plan.path,
+        &plan.root,
         &submodule_checkouts(&plan.path)?,
     )?);
     let tip = plan.tip.as_str();
@@ -694,7 +710,7 @@ pub fn cleanup_worktree(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Cl
     // here, right before removing.
     let submodules = submodule_checkouts(&plan.path)?;
     if !submodules.is_empty() {
-        let losses = submodule_losses(&plan.path, &submodules)?;
+        let losses = submodule_losses(&plan.path, &plan.root, &submodules)?;
         ensure!(
             losses.is_empty(),
             "Its submodules hold work that would be lost: {}. Nothing was deleted.",

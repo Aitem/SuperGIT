@@ -438,3 +438,36 @@ fn force_never_deletes_a_recreated_branch() {
     assert!(sg_git::force_delete_branch(&pending, &CleanupPolicy::default()).is_err());
     assert!(fixture.branch_exists());
 }
+
+#[test]
+fn submodule_commits_the_main_checkout_also_has_are_not_lost() {
+    let fixture = with_submodule();
+    // The main checkout's copy of the submodule gets a commit no remote has…
+    let main_lib = fixture.root.join("vendor/lib");
+    for (key, value) in [("user.name", "Tester"), ("user.email", "test@example.com")] {
+        fixture.git(&main_lib, &["config", key, value]);
+    }
+    fixture.git(&main_lib, &["switch", "-q", "-c", "shared"]);
+    std::fs::write(main_lib.join("file.txt"), "shared\n").unwrap();
+    fixture.git(&main_lib, &["commit", "-qam", "shared"]);
+    // …and the worktree's copy has it too (as `submodule update` fetches a
+    // recorded commit without updating remote-tracking refs).
+    let lib = fixture.task.join("vendor/lib");
+    fixture.git(
+        &lib,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "-q",
+            main_lib.to_str().unwrap(),
+            "shared:shared",
+        ],
+    );
+
+    let check = sg_git::cleanup_check(&fixture.plan(), &CleanupPolicy::default()).unwrap();
+    assert!(check.unsaved.is_empty(), "{check:?}");
+    let outcome = sg_git::cleanup_worktree(&fixture.plan(), &CleanupPolicy::default()).unwrap();
+    assert!(matches!(outcome, CleanupOutcome::Complete));
+    assert!(!fixture.task.exists());
+}
