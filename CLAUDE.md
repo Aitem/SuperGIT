@@ -256,13 +256,15 @@ Background music from YouTube links: Settings ▸ Radio holds the playlist
 (`settings.json` `radio_links`, one link per line: videos, playlists,
 mixes like `watch?v=…&list=RD…`; `radio_volume`). Needs `mpv` and
 `yt-dlp` (`brew install mpv yt-dlp`; `SUPERGIT_MPV` / `SUPERGIT_YTDLP`
-override the lookup); without them the panel says what to install.
+override the lookup); without them the player says what to install.
 - One `Radio` entity for the app (`SuperGitApp::radio`): it plays on
-  whatever project is open. Idle until wanted (its panel shows, Play):
-  then it looks for the tools, reads `radio.json` (support dir: the links'
-  listings and the last track; listings older than a week are listed
-  again) and lists the rest with `yt-dlp --flat-playlist -J` (four links
-  at a time, threads of their own).
+  whatever project is open. The player on screen reads `radio.json`
+  (support dir: the links' listings and the last track, so it names what
+  Play plays); the rest waits until it is wanted (Play, the playlist):
+  then it looks for the tools and lists the links it has no listing for
+  (and those older than a week) with `yt-dlp --flat-playlist -J` (four
+  links at a time, threads of their own). A Play before the tools or a
+  track are there waits for them (`Status::Loading`).
 - mpv: one process, `--idle --no-video --no-config`, started with the
   first Play off the main thread. Its IPC connection is a socket pair
   given as its stdin (`--input-ipc-client=fd://0`): no socket file, and
@@ -271,22 +273,26 @@ override the lookup); without them the panel says what to install.
   its yt-dlp hook resolves the stream); the radio picks the next when one
   ends (`end-file eof`), the last back to the first. Failed tracks are
   skipped for the session; three in a row stop the radio with mpv's
-  logged reason. Positions arrive once a second; the window redraws for
-  them only while the panel shows (`Radio::revision` counts the rest).
+  logged reason. Positions arrive once a second; the app redraws for
+  them only while the player shows (`Radio::revision` counts the rest).
   macOS media keys reach mpv: play/pause act on it, next/previous come
   back as `client-message` (`keybind NEXT script-message …`).
-- UI (`app/radio.rs`): the right rail's last square (a folder project's
-  rail holds it alone) shows the state while the panel is hidden — a note
-  (off), sound bars (playing), a pause badge, a spinner (opening a track),
-  a warning badge (stopped by an error); hovered, the track. Its panel is
-  `ReviewTab::Radio`: the track, progress (click seeks), Previous /
-  Play-Pause / Next, volume, then the playlist by link (click plays).
-  View ▸ Radio has the same commands.
+- UI (`app/radio.rs`): the player sits at the sidebar's foot, always
+  (folder projects too): the track, a line with its channel and playlist
+  (or what the radio does, an error) and the time, the progress (click
+  seeks), Previous / Play-Pause / Next, volume, and the playlist button:
+  a popover (`Popover`, `RadioView::playlist_open`) with Reload and
+  Settings, then the tracks by link (click plays; it opens scrolled to
+  the track on). No links or no tools: a notice in the player's place
+  (Add Links; the install command with Copy and Check Again). The
+  collapsed sidebar's rail keeps a Play/Pause square at its foot, above
+  "⋯" (spinner / warning badge; hovered, the track). View ▸ Radio: Show
+  or Hide Playlist (expands the sidebar), Play or Pause, Next, Previous.
 - Tests: `cargo test -p sg_radio` (fake `mpv` / `yt-dlp` scripts); real
   ones, opt-in: `cargo test -p sg_radio --test live -- --ignored --nocapture`.
   UI checks: `SUPERGIT_DEBUG_RADIO=playing|paused|loading|failed|missing`
-  (screenshot builds) fakes a radio in that state, `SUPERGIT_TAB=radio`
-  opens its panel.
+  (screenshot builds) fakes a radio in that state,
+  `SUPERGIT_DEBUG_RADIO_PLAYLIST=1` opens its playlist.
 
 Core crates are UI-agnostic and synchronous; the app runs them on GPUI's
 background executor and applies results on the main thread. Keep it that way:
@@ -415,7 +421,7 @@ SUPERGIT_TAB=changes SUPERGIT_SCREENSHOT=/tmp/ui.png SUPERGIT_SCREENSHOT_DELAY=6
 
 Then read the PNG. Use this to verify every UI change. Screenshot runs open a
 real (unfocused) window — keep them few, the user may be working.
-`SUPERGIT_TAB=history|changes|prs|issues|radio|files` opens the review panel on that tab;
+`SUPERGIT_TAB=history|changes|prs|issues|files` opens the review panel on that tab;
 `SUPERGIT_DEBUG_FILE=<path>` (screenshot builds, with `SUPERGIT_TAB=files`)
 shows that file of the worktree, its folders open, and
 `SUPERGIT_DEBUG_FILES_SEARCH=<query>` starts the tree's search with it;
@@ -526,8 +532,8 @@ never commit, push or create worktrees there without asking.
   panel and the status bar, full width. While the conversation is hidden
   (`cmd-l`) the Git bar spans the review panel.
 - **Review panel and right rail**: the rail (`render_review_rail`) holds
-  History, Changes, Pull requests, Issues and Files squares (`ReviewTab`),
-  then the radio's (see Radio); a click shows
+  History, Changes, Pull requests, Issues and Files squares (`ReviewTab`);
+  a click shows
   that panel right of the conversation, a click on the shown one hides
   it. `RepositoryView::review_open` / `review_tab` / `review_width`
   (the panel keeps its width when the window resizes; the conversation

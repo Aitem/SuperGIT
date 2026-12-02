@@ -15,7 +15,7 @@ mod issues;
 mod projects;
 mod pulls;
 mod radio;
-pub(crate) use radio::{RadioNextTrack, RadioPlayPause, RadioPreviousTrack, ToggleRadio};
+pub(crate) use radio::{RadioNextTrack, RadioPlayPause, RadioPreviousTrack, ToggleRadioPlaylist};
 pub(crate) mod settings_window;
 mod sidebar;
 mod staged_commit;
@@ -116,7 +116,6 @@ impl ReviewTab {
             "changes" => Self::Changes,
             "prs" | "pr" => Self::PullRequests,
             "issues" | "issue" => Self::Issues,
-            "radio" => Self::Radio,
             "files" => Self::Files,
             _ => Self::History,
         }
@@ -332,7 +331,7 @@ pub struct SuperGitApp {
     chat_open: bool,
     /// Shells per worktree under the review (`cmd-j`).
     terminal_panel: terminal_panel::TerminalPanel,
-    /// The radio (one for the app) and its panel's state.
+    /// The radio (one for the app) and its player's state.
     radio: radio::RadioView,
     message: Option<(String, bool)>,
 
@@ -431,15 +430,10 @@ impl SuperGitApp {
             Some(model::Project::Folder(root)) => (None, Some(root)),
             None => (None, None),
         };
-        // `SUPERGIT_TAB` opens the review panel on that tab (a folder
-        // project's only on the radio).
-        let root = repo
-            .as_ref()
-            .map(|repo| repo.root.clone())
-            .or(folder.clone());
-        let tab = match root {
-            Some(root) => {
-                let view = persisted.repositories.entry(root).or_default();
+        // `SUPERGIT_TAB` opens the review panel on that tab.
+        let tab = match &repo {
+            Some(repo) => {
+                let view = persisted.repositories.entry(repo.root.clone()).or_default();
                 if let Some(tab) = initial_tab() {
                     view.review_tab = tab;
                     view.review_open = true;
@@ -639,8 +633,9 @@ impl SuperGitApp {
     /// The room under the worktree's header left of its rail: the
     /// conversation and the review panel share it.
     fn body_width(&self, window: &Window, cx: &App) -> f32 {
-        // A worktree's rail stays at the right edge, panel open or not.
-        let rail = if self.selected.is_some() {
+        // A worktree's rail stays at the right edge, panel open or not (a
+        // folder project has none).
+        let rail = if self.selected.is_some() && self.repo.is_some() {
             RAIL_WIDTH
         } else {
             0.
@@ -654,10 +649,10 @@ impl SuperGitApp {
         self.selected.is_some() && self.review_open()
     }
 
-    /// The review panel is open: a repository's, or in a folder project
-    /// (nothing to review) the radio's.
+    /// The review panel is open: only a repository has one (a folder
+    /// project has nothing to review).
     fn review_open(&self) -> bool {
-        (self.repo.is_some() || self.tab == ReviewTab::Radio) && self.repository_view().review_open
+        self.repo.is_some() && self.repository_view().review_open
     }
 
     /// The conversation is on screen under the worktree's header: always,
@@ -3202,9 +3197,11 @@ impl SuperGitApp {
             .render_header(&info, window_buttons, &theme, cx)
             .into_any_element();
         let header = self.window_drag_area(header, cx);
-        // A folder project has nothing to review: its rail holds the
-        // radio alone.
-        let rail = Some(self.render_review_rail(&info, cx));
+        // A folder project has nothing to review: no rail.
+        let rail = self
+            .repo
+            .is_some()
+            .then(|| self.render_review_rail(&info, cx));
         // The header spans the window to its right edge; the rail sits under
         // it, beside the conversation and the panel it opens. Elastic: wide
         // content (a long commit message, a diff line) must not push the
@@ -3356,7 +3353,6 @@ impl SuperGitApp {
                 self.ensure_issues(window, cx);
                 self.render_issues(info, cx)
             }
-            ReviewTab::Radio => self.render_radio(cx),
             ReviewTab::Files => self.render_files(info, width, window, cx),
         }
     }
@@ -3383,7 +3379,7 @@ impl SuperGitApp {
     /// A rail button: shows the review panel on `tab`, or hides it when it
     /// already shows `tab` (the conversation then takes the room again).
     fn toggle_review(&mut self, tab: ReviewTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.folder.is_some() && tab != ReviewTab::Radio {
+        if self.folder.is_some() {
             self.flash("A folder without Git has nothing to review", false, cx);
             return;
         }
@@ -3637,7 +3633,7 @@ impl SuperGitApp {
                 let (state, patch, comparison) = self.pr_diff_context()?;
                 (state, patch, comparison, None)
             }
-            ReviewTab::Issues | ReviewTab::Radio | ReviewTab::Files => {
+            ReviewTab::Issues | ReviewTab::Files => {
                 anyhow::bail!("Open Changes, History or a pull request's files first")
             }
         };
@@ -5162,10 +5158,9 @@ impl SuperGitApp {
     }
 
     /// The rail at the right edge, under the worktree's header: one square
-    /// per review panel (History, Changes, Pull requests, Issues), then,
-    /// a little apart, the radio's (`app/radio.rs`; a folder project's rail
-    /// holds it alone). A click shows that panel right of the conversation,
-    /// or hides it when it is the one shown. The shown one sits on a background; hovered, a square shows
+    /// per review panel (History, Changes, Pull requests, Issues). A click
+    /// shows that panel right of the conversation, or hides it when it is
+    /// the one shown. The shown one sits on a background; hovered, a square shows
     /// its name at once to its left. Every square is as wide as the rail,
     /// easy to hit. No lines under them: they would sit just below the bars
     /// beside (shorter than a square) and not meet their lines.
@@ -5226,43 +5221,38 @@ impl SuperGitApp {
                 format!("Files ({MOD}-shift-e)"),
             ),
         ];
-        // A folder project has nothing to review: the radio alone.
-        let git = self.repo.is_some();
-        let squares = items
-            .into_iter()
-            .filter(|_| git)
-            .map(|(tab, id, icon, label)| {
-                let shown = open && self.tab == tab;
-                let square = rail_square(id, theme.border)
-                    .border_b_0()
-                    .when(shown, |el| el.bg(theme.sidebar_accent))
-                    .hover(|el| {
-                        el.bg(if shown {
-                            theme.sidebar_accent
-                        } else {
-                            theme.list_hover
-                        })
+        let squares = items.map(|(tab, id, icon, label)| {
+            let shown = open && self.tab == tab;
+            let square = rail_square(id, theme.border)
+                .border_b_0()
+                .when(shown, |el| el.bg(theme.sidebar_accent))
+                .hover(|el| {
+                    el.bg(if shown {
+                        theme.sidebar_accent
+                    } else {
+                        theme.list_hover
                     })
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.toggle_review(tab, window, cx)),
-                    )
-                    .child(
-                        Icon::new(icon)
-                            .with_size(Size::Medium)
-                            .text_color(if shown {
-                                theme.foreground
-                            } else {
-                                theme.muted_foreground
-                            }),
-                    );
-                rail_label(
-                    SharedString::from(format!("{id}-label")),
-                    label.into(),
-                    square,
-                    LabelSide::Left,
-                    &theme,
+                })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_review(tab, window, cx)),
                 )
-            });
+                .child(
+                    Icon::new(icon)
+                        .with_size(Size::Medium)
+                        .text_color(if shown {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        }),
+                );
+            rail_label(
+                SharedString::from(format!("{id}-label")),
+                label.into(),
+                square,
+                LabelSide::Left,
+                &theme,
+            )
+        });
         v_flex()
             .id("review-rail")
             .w(px(RAIL_WIDTH))
@@ -5271,9 +5261,6 @@ impl SuperGitApp {
             .border_l_1()
             .border_color(theme.border)
             .children(squares)
-            // Not a view of the worktree: a little apart.
-            .when(git, |rail| rail.child(div().h(px(8.)).flex_none()))
-            .child(self.render_radio_square(open, &theme, cx))
             .into_any_element()
     }
 
@@ -5553,7 +5540,7 @@ impl Render for SuperGitApp {
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_history))
             .on_action(cx.listener(Self::toggle_files_panel))
-            .on_action(cx.listener(Self::toggle_radio))
+            .on_action(cx.listener(Self::toggle_radio_playlist))
             .on_action(cx.listener(Self::radio_play_pause))
             .on_action(cx.listener(Self::radio_next))
             .on_action(cx.listener(Self::radio_previous))

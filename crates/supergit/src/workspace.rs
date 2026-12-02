@@ -174,8 +174,6 @@ pub enum ReviewTab {
     Changes,
     PullRequests,
     Issues,
-    /// The radio's player (not the worktree's: one for the app).
-    Radio,
     /// The worktree's files as a tree, and the file picked in it.
     Files,
 }

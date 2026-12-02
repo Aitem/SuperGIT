@@ -1,14 +1,15 @@
-//! The radio in the window (`crate::radio` plays it). Its square sits under
-//! the right rail's review squares and says what the radio does while its
-//! panel is hidden: a note when it is off, sound bars while it plays, a
-//! pause mark, a spinner while a track opens, a warning when it stopped on
-//! an error; hovered, the track's name. Its panel (`ReviewTab::Radio`): the
-//! track on, its progress (click to seek), Previous / Play-Pause / Next,
-//! the volume, and the playlist link by link (click a track to play it).
+//! The radio in the window (`crate::radio` plays it), at the sidebar's foot
+//! whatever project is open: the track on (its channel and playlist, or
+//! what the radio is doing, and the time), its progress (click to seek),
+//! Previous / Play-Pause / Next, the volume, and the playlist in a popover
+//! (each link's tracks; click one to play it). What keeps it from playing
+//! (no links, no mpv or yt-dlp) takes the player's place. The collapsed
+//! sidebar's rail keeps a Play/Pause square at its foot.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
 use sg_radio::{Track, clock};
@@ -19,12 +20,15 @@ use crate::radio::{Radio, Status};
 actions!(
     supergit,
     [
-        ToggleRadio,
+        ToggleRadioPlaylist,
         RadioPlayPause,
         RadioNextTrack,
         RadioPreviousTrack
     ]
 );
+
+/// The playlist popover's width.
+const PLAYLIST_WIDTH: f32 = 360.;
 
 /// The radio's part of the window.
 pub(super) struct RadioView {
@@ -32,11 +36,15 @@ pub(super) struct RadioView {
     volume: Entity<SliderState>,
     /// The progress bar, for seeking with a click.
     bar: Rc<Cell<Bounds<Pixels>>>,
+    /// The playlist's rows, scrolled to the track on when it opens.
     scroll: ScrollHandle,
+    scroll_to_now: Rc<Cell<bool>>,
+    /// The playlist popover shows.
+    playlist_open: bool,
     /// The install command's selection (`cmd-c` copies it).
     hint_selection: gpui_kit::base::TextSelectionHandle,
-    /// The radio's revision drawn last: the clock alone redraws only the
-    /// panel.
+    /// The radio's revision drawn last: the clock alone redraws only while
+    /// the player shows.
     revision: u64,
 }
 
@@ -68,7 +76,7 @@ impl RadioView {
         let subscriptions = vec![
             cx.observe(&radio, |this, radio, cx| {
                 let revision = radio.read(cx).revision();
-                if revision != this.radio.revision || this.radio_shown() {
+                if revision != this.radio.revision || this.radio_player_shown() {
                     this.radio.revision = revision;
                     cx.notify();
                 }
@@ -94,30 +102,67 @@ impl RadioView {
             volume,
             bar: Rc::new(Cell::new(Bounds::default())),
             scroll: ScrollHandle::new(),
+            scroll_to_now: Rc::new(Cell::new(false)),
+            playlist_open: false,
             hint_selection,
             revision: 0,
         };
         (view, subscriptions)
     }
+
+    /// Closes the playlist (the sidebar collapses: its trigger goes).
+    pub(super) fn close_playlist(&mut self) {
+        self.playlist_open = false;
+    }
 }
 
 impl SuperGitApp {
-    /// The radio's panel is on screen.
-    pub(super) fn radio_shown(&self) -> bool {
-        self.review_shown() && self.tab == ReviewTab::Radio
+    /// The player is on screen: the sidebar shows, not collapsed.
+    pub(super) fn radio_player_shown(&self) -> bool {
+        self.projects_visible() && !self.persisted.projects.collapsed
     }
 
-    /// View ▸ Radio: shows or hides the radio's panel.
-    pub(super) fn toggle_radio(
-        &mut self,
-        _: &ToggleRadio,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.selected.is_none() {
+    /// The playlist popover opens or closes; opening wants the radio (its
+    /// links listed) and scrolls to the track on.
+    fn set_radio_playlist_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.radio.playlist_open == open {
             return;
         }
-        self.toggle_review(ReviewTab::Radio, window, cx);
+        self.radio.playlist_open = open;
+        if open {
+            self.radio.scroll_to_now.set(true);
+            self.radio.radio.update(cx, |radio, cx| radio.activate(cx));
+        }
+        cx.notify();
+    }
+
+    /// View ▸ Radio ▸ Show or Hide Playlist: the popover over the player
+    /// (the sidebar expands for it). Without links, Settings ▸ Radio.
+    pub(super) fn toggle_radio_playlist(
+        &mut self,
+        _: &ToggleRadioPlaylist,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.projects_visible() {
+            return;
+        }
+        let radio = self.radio.radio.read(cx);
+        if radio.links().is_empty() {
+            open_radio_settings(cx);
+            return;
+        }
+        // Missing tools take the player's place: the sidebar shows why.
+        let missing_tools = radio.tools().is_some_and(|tools| !tools.ready());
+        let open = if self.persisted.projects.collapsed {
+            self.persisted.projects.collapsed = false;
+            self.queue_persist(cx);
+            true
+        } else {
+            !self.radio.playlist_open
+        };
+        self.set_radio_playlist_open(open && !missing_tools, cx);
+        cx.notify();
     }
 
     pub(super) fn radio_play_pause(
@@ -148,7 +193,8 @@ impl SuperGitApp {
     }
 
     /// Screenshot builds: `SUPERGIT_DEBUG_RADIO=playing|paused|loading|
-    /// failed|missing` shows the radio in that state, without mpv or yt-dlp.
+    /// failed|missing` shows the radio in that state, without mpv or yt-dlp;
+    /// `SUPERGIT_DEBUG_RADIO_PLAYLIST=1` opens its playlist.
     #[cfg(feature = "screenshot")]
     pub(super) fn debug_radio(&mut self, cx: &mut Context<Self>) {
         if let Ok(state) = std::env::var("SUPERGIT_DEBUG_RADIO") {
@@ -156,221 +202,191 @@ impl SuperGitApp {
                 .radio
                 .update(cx, |radio, cx| radio.debug(&state, cx));
         }
+        if std::env::var_os("SUPERGIT_DEBUG_RADIO_PLAYLIST").is_some() {
+            self.radio.playlist_open = true;
+            self.radio.scroll_to_now.set(true);
+        }
     }
 
-    /// The rail's radio square: what the radio does, in its icon.
-    pub(super) fn render_radio_square(
+    /// The collapsed sidebar's radio square: Play or Pause, the track
+    /// beside it on hover; a badge while a track opens or after an error.
+    /// Without links it opens Settings ▸ Radio.
+    pub(super) fn render_radio_rail_square(
         &self,
-        open: bool,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use gpui_kit::component::Size;
         let radio = self.radio.radio.read(cx);
         let status = radio.status();
+        let links = !radio.links().is_empty();
+        let playing = matches!(
+            status,
+            Status::Playing | Status::Buffering | Status::Loading
+        );
         let title = radio.now().map(|now| now.track.title.clone());
-        let shown = open && self.tab == ReviewTab::Radio;
-        let label = match (status, &title) {
-            (Status::Playing, Some(title)) => format!("Radio · Playing: {title}"),
-            (Status::Paused, Some(title)) => format!("Radio · Paused: {title}"),
-            (Status::Loading, Some(title)) => format!("Radio · Opening: {title}"),
-            (Status::Buffering, Some(title)) => format!("Radio · Buffering: {title}"),
-            (Status::Failed, _) => {
-                format!("Radio · Stopped: {}", radio.error().unwrap_or("an error"))
-            }
-            _ => "Radio".to_string(),
-        };
-        // Shapes, not only colors: bars while it plays, a pause mark, a
-        // spinner, a warning.
-        let color = if shown || status != Status::Off {
-            theme.foreground
+        let action = if playing {
+            "Pause the radio"
         } else {
-            theme.muted_foreground
+            "Play the radio"
         };
-        let icon = match status {
-            Status::Loading | Status::Buffering => Spinner::new()
-                .with_size(Size::Medium)
-                .color(theme.muted_foreground)
-                .into_any_element(),
-            Status::Playing => Icon::new(IconName::AudioLines)
-                .with_size(Size::Medium)
-                .text_color(theme.blue)
-                .into_any_element(),
-            Status::Off | Status::Paused | Status::Failed => Icon::new(IconName::Music)
-                .with_size(Size::Medium)
-                .text_color(color)
-                .into_any_element(),
+        let label = match (status, title) {
+            _ if !links => "Radio: add YouTube links in Settings ▸ Radio".to_string(),
+            (Status::Failed, _) => format!(
+                "{action} · stopped: {}",
+                radio.error().unwrap_or("an error")
+            ),
+            (_, Some(title)) => format!("{action} · {title}"),
+            (_, None) => action.to_string(),
         };
-        let badge = match status {
-            Status::Paused => Some((IconName::Pause, theme.foreground)),
-            Status::Failed => Some((IconName::TriangleAlert, theme.danger)),
+        let icon = if !links {
+            IconName::Music
+        } else if playing {
+            IconName::Pause
+        } else {
+            IconName::Play
+        };
+        let badge: Option<AnyElement> = match status {
+            Status::Loading | Status::Buffering => Some(
+                Spinner::new()
+                    .with_size(px(10.))
+                    .color(theme.muted_foreground)
+                    .into_any_element(),
+            ),
+            Status::Failed => Some(
+                Icon::new(IconName::TriangleAlert)
+                    .with_size(px(10.))
+                    .text_color(theme.danger)
+                    .into_any_element(),
+            ),
             _ => None,
         };
-        let square = rail_square("rail-radio", theme.border)
+        let square = rail_square("rail-radio", theme.sidebar_border)
             .border_b_0()
+            .border_t_1()
             .relative()
-            .when(shown, |el| el.bg(theme.sidebar_accent))
-            .hover(|el| {
-                el.bg(if shown {
-                    theme.sidebar_accent
+            .hover(|el| el.bg(theme.list_hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if links {
+                    this.radio.radio.update(cx, |radio, cx| radio.toggle(cx));
                 } else {
-                    theme.list_hover
-                })
-            })
-            .on_click(
-                cx.listener(|this, _, window, cx| this.toggle_review(ReviewTab::Radio, window, cx)),
+                    open_radio_settings(cx);
+                }
+            }))
+            .child(
+                Icon::new(icon)
+                    .with_size(Size::Medium)
+                    .text_color(if links {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    }),
             )
-            .child(icon)
-            .when_some(badge, |el, (badge, badge_color)| {
+            .when_some(badge, |el, badge| {
                 el.child(
                     div()
                         .absolute()
-                        .right(px(10.))
-                        .bottom(px(10.))
+                        .right(px(7.))
+                        .bottom(px(7.))
                         .size(px(14.))
                         .rounded_full()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(if shown {
-                            theme.sidebar_accent
-                        } else {
-                            theme.background
-                        })
-                        .child(Icon::new(badge).with_size(px(10.)).text_color(badge_color)),
+                        .bg(theme.sidebar)
+                        .child(badge),
                 )
             });
         rail_label(
             "rail-radio-label",
             label.into(),
             square,
-            LabelSide::Left,
+            LabelSide::Right,
             theme,
         )
         .into_any_element()
     }
 
-    /// The radio's panel.
-    pub(super) fn render_radio(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The sidebar's foot: the radio's player, or what keeps it from
+    /// playing.
+    pub(super) fn render_radio_widget(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        self.radio.radio.update(cx, |radio, cx| radio.activate(cx));
-        let radio = self.radio.radio.read(cx);
-        let links = !radio.links().is_empty();
-        let tools_ready = radio.tools().is_some_and(sg_radio::Tools::ready);
-        let listing = radio.listing();
-        let bar = toolbar(&theme)
-            .gap_2()
-            .child(
-                Icon::new(IconName::Music)
-                    .small()
-                    .text_color(theme.muted_foreground),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Radio"),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("radio-reload")
-                    .icon(IconName::RefreshCw)
-                    .small()
-                    .ghost()
-                    .loading(listing)
-                    .disabled(!links || !tools_ready || listing)
-                    .tooltip(if !links {
-                        "No links to list: add them in Settings ▸ Radio"
-                    } else if !tools_ready {
-                        "yt-dlp lists the links: install it first"
-                    } else if listing {
-                        "Listing the links' tracks…"
-                    } else {
-                        "List the links' tracks again from YouTube"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.radio.radio.update(cx, |radio, cx| radio.reload(cx));
-                    })),
-            )
-            .child(
-                Button::new("radio-edit")
-                    .icon(IconName::Settings)
-                    .small()
-                    .ghost()
-                    .tooltip("Edit the playlist in Settings")
-                    .on_click(cx.listener(|_, _, _, cx| open_radio_settings(cx))),
-            );
-        let body = if let Some(notice) = self.radio_notice(&theme, cx) {
-            notice
-        } else {
-            v_flex()
-                .size_full()
-                .child(self.render_radio_player(&theme, cx))
-                .child(self.render_radio_playlist(&theme, cx))
-                .into_any_element()
+        if !self.radio.radio.read(cx).links().is_empty() {
+            self.radio.radio.update(cx, |radio, cx| radio.show(cx));
+        }
+        let body = match self.radio_notice(&theme, cx) {
+            Some(notice) => notice,
+            None => self.render_radio_player(&theme, cx),
         };
         v_flex()
-            .size_full()
-            .child(bar)
-            .child(div().flex_1().min_h_0().child(body))
+            .id("sidebar-radio")
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .border_t_1()
+            .border_color(theme.sidebar_border)
+            .child(body)
             .into_any_element()
     }
 
-    /// What keeps the radio from playing at all: no links, no tools.
+    /// What keeps the radio from playing at all: no links, no tools (once
+    /// looked for: until then the player shows).
     fn radio_notice(
         &self,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let radio = self.radio.radio.read(cx);
-        let notice = |title: &str, detail: String| {
-            v_flex()
-                .p_4()
-                .gap_2()
-                .text_sm()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.to_string()),
-                )
-                .child(div().text_color(theme.muted_foreground).child(detail))
-        };
         if radio.links().is_empty() {
             return Some(
-                notice(
-                    "No playlist yet",
-                    "Add YouTube links in Settings ▸ Radio, one per line: videos, playlists \
-                     or mixes. They play in that order, the last back to the first."
-                        .to_string(),
-                )
-                .child(
-                    h_flex().child(
-                        Button::new("radio-open-settings")
-                            .label("Open Settings")
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::Music)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
+                                    .child("Radio"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child("No playlist yet"),
+                            ),
+                    )
+                    .child(
+                        Button::new("radio-add-links")
+                            .label("Add Links")
                             .small()
                             .outline()
-                            .tooltip(format!("Edit the radio's playlist ({MOD}-,)"))
+                            .flex_none()
+                            .tooltip("Add YouTube videos, playlists or mixes in Settings ▸ Radio")
                             .on_click(cx.listener(|_, _, _, cx| open_radio_settings(cx))),
-                    ),
-                )
-                .into_any_element(),
-            );
-        }
-        let Some(tools) = radio.tools() else {
-            return Some(
-                notice("Looking for mpv and yt-dlp…", String::new())
-                    .child(Spinner::new().small().color(theme.muted_foreground))
+                    )
                     .into_any_element(),
             );
-        };
+        }
+        let tools = radio.tools()?;
         if tools.ready() {
             return None;
         }
         let looking = radio.looking_for_tools();
         let missing = tools.missing().join(" and ");
-        let mut detail = format!(
-            "The radio needs {missing}: mpv plays the sound, yt-dlp reads the YouTube links."
-        );
+        let mut detail = "mpv plays the sound, yt-dlp reads the YouTube links.".to_string();
         for problem in [&tools.mpv, &tools.ytdlp]
             .into_iter()
             .filter_map(|tool| tool.as_ref().err())
@@ -382,56 +398,82 @@ impl SuperGitApp {
         }
         let hint = tools.install_hint().unwrap_or_default();
         Some(
-            notice(&format!("Install {missing}"), detail)
-                // Selectable and copyable: a command to run elsewhere.
+            v_flex()
+                .px_3()
+                .py_2()
+                .gap_1p5()
                 .child(
                     h_flex()
                         .gap_2()
                         .items_center()
                         .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(theme.muted)
-                                .min_w_0()
-                                .overflow_hidden()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_xs()
-                                .child(crate::selectable::SelectableLabel::new(
-                                    "radio-install-hint",
-                                    self.radio.hint_selection.clone(),
-                                    hint.clone(),
-                                    Vec::new(),
-                                )),
+                            Icon::new(IconName::TriangleAlert)
+                                .small()
+                                .text_color(theme.warning),
                         )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Install {missing}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(detail),
+                )
+                // Selectable and copyable: a command to run elsewhere.
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.muted)
+                        .min_w_0()
+                        .overflow_hidden()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .child(crate::selectable::SelectableLabel::new(
+                            "radio-install-hint",
+                            self.radio.hint_selection.clone(),
+                            hint.clone(),
+                            Vec::new(),
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
                         .child(crate::selectable::CopyButton::new(
                             "radio-copy-install",
                             hint,
                             "Copy the install command",
-                        )),
-                )
-                .child(
-                    h_flex().child(
-                        Button::new("radio-look-again")
-                            .label("Check Again")
-                            .small()
-                            .outline()
-                            .loading(looking)
-                            .disabled(looking)
-                            .tooltip("Look for mpv and yt-dlp again, once installed")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.radio
-                                    .radio
-                                    .update(cx, |radio, cx| radio.look_for_tools(cx));
-                            })),
-                    ),
+                        ))
+                        .child(
+                            Button::new("radio-look-again")
+                                .label("Check Again")
+                                .small()
+                                .outline()
+                                .loading(looking)
+                                .disabled(looking)
+                                .tooltip("Look for mpv and yt-dlp again, once installed")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.radio
+                                        .radio
+                                        .update(cx, |radio, cx| radio.look_for_tools(cx));
+                                })),
+                        ),
                 )
                 .into_any_element(),
         )
     }
 
-    /// The track on, its progress, the controls and the volume.
+    /// The track on, what the radio does, the time, the progress, the
+    /// controls, the volume and the playlist. The same rows in every state,
+    /// so nothing in the sidebar moves.
     fn render_radio_player(
         &self,
         theme: &gpui_kit::component::Theme,
@@ -442,13 +484,9 @@ impl SuperGitApp {
         let now = radio.now().cloned();
         let position = radio.position();
         let duration = radio.duration();
-        let has_tracks = radio.sources().iter().any(|source| {
-            source
-                .listing
-                .as_ref()
-                .is_some_and(|l| !l.tracks.is_empty())
-        });
-        let (title, subtitle) = match &now {
+        let has_tracks = radio.track_count() > 0;
+        let can_play = radio.can_play();
+        let (title, about) = match &now {
             Some(now) => (
                 now.track.title.clone(),
                 [
@@ -461,38 +499,37 @@ impl SuperGitApp {
                 .join(" · "),
             ),
             None => (
-                "Nothing on yet".to_string(),
+                "Radio".to_string(),
                 if has_tracks {
                     "Play starts the playlist's first track".to_string()
                 } else {
-                    "Listing the playlist's tracks…".to_string()
+                    "Play lists the playlist's tracks first".to_string()
                 },
             ),
         };
-        let count = radio
-            .sources()
-            .iter()
-            .filter_map(|source| source.listing.as_ref())
-            .map(|listing| listing.tracks.len())
-            .sum::<usize>();
-        let place = now.as_ref().and_then(|now| {
-            radio
-                .sources()
-                .iter()
-                .filter_map(|source| {
-                    source
-                        .listing
-                        .as_ref()
-                        .map(|listing| (source.link.as_str(), listing))
-                })
-                .flat_map(|(link, listing)| listing.tracks.iter().map(move |t| (link, t)))
-                .position(|(link, track)| link == now.link && track.id == now.track.id)
-                .map(|ix| format!("Track {} of {count}", ix + 1))
+        // One line, always there: what is happening or went wrong, else
+        // where the track comes from.
+        let (line, busy, failed) = match status {
+            Status::Failed => (radio.error().unwrap_or("Stopped").to_string(), false, true),
+            Status::Loading if radio.tools().is_none() => {
+                ("Looking for mpv and yt-dlp…".to_string(), true, false)
+            }
+            Status::Loading if now.is_none() => {
+                ("Listing the playlist's tracks…".to_string(), true, false)
+            }
+            Status::Loading => ("Opening the track…".to_string(), true, false),
+            Status::Buffering => ("Buffering…".to_string(), true, false),
+            Status::Playing | Status::Paused | Status::Off => (about, false, false),
+        };
+        let on =
+            now.is_some() && matches!(status, Status::Playing | Status::Paused | Status::Buffering);
+        let time = on.then(|| match duration {
+            Some(duration) => format!("{} / {}", clock(position), clock(duration)),
+            None => format!("{} · Live", clock(position)),
         });
         let volume = radio.volume();
-        let error = radio.error().map(str::to_string);
-        let fraction = match (duration, &now) {
-            (Some(duration), Some(_)) if duration > 0. => (position / duration).clamp(0., 1.),
+        let fraction = match (duration, on) {
+            (Some(duration), true) if duration > 0. => (position / duration).clamp(0., 1.),
             _ => 0.,
         };
         let seekable = duration.is_some() && matches!(status, Status::Playing | Status::Paused);
@@ -501,7 +538,7 @@ impl SuperGitApp {
             .id("radio-progress")
             .relative()
             .w_full()
-            .h(px(14.))
+            .h(px(12.))
             .flex()
             .items_center()
             .when(seekable, |el| el.cursor_pointer())
@@ -543,99 +580,6 @@ impl SuperGitApp {
                     }),
                 )
             });
-        let times = h_flex()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(div().child(if now.is_some() {
-                clock(position)
-            } else {
-                String::new()
-            }))
-            .child(div().flex_1())
-            .child(div().child(match (duration, &now) {
-                (Some(duration), Some(_)) => clock(duration),
-                (None, Some(_)) => "Live".to_string(),
-                _ => String::new(),
-            }));
-        let playing = matches!(status, Status::Playing | Status::Buffering);
-        let can_play = now.is_some() || has_tracks;
-        let can_step = has_tracks;
-        let controls = h_flex()
-            .gap_2()
-            .items_center()
-            .child(
-                Button::new("radio-previous")
-                    .icon(IconName::SkipBack)
-                    .ghost()
-                    .disabled(!can_step)
-                    .tooltip("Previous track, or this one from its start")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.radio.radio.update(cx, |radio, cx| radio.previous(cx));
-                    })),
-            )
-            .child(
-                Button::new("radio-play")
-                    .icon(if playing || status == Status::Loading {
-                        IconName::Pause
-                    } else {
-                        IconName::Play
-                    })
-                    .primary()
-                    .large()
-                    .rounded_full()
-                    .disabled(!can_play)
-                    .tooltip(match status {
-                        Status::Playing | Status::Buffering | Status::Loading => "Pause",
-                        Status::Paused => "Go on playing",
-                        Status::Off | Status::Failed if can_play => "Play the radio",
-                        _ => "No track listed yet",
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.radio.radio.update(cx, |radio, cx| radio.toggle(cx));
-                    })),
-            )
-            .child(
-                Button::new("radio-next")
-                    .icon(IconName::SkipForward)
-                    .ghost()
-                    .disabled(!can_step)
-                    .tooltip("Next track")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.radio.radio.update(cx, |radio, cx| radio.next(cx));
-                    })),
-            )
-            .child(div().flex_1())
-            .child(
-                Icon::new(if volume == 0. {
-                    IconName::VolumeX
-                } else {
-                    IconName::Volume2
-                })
-                .small()
-                .text_color(theme.muted_foreground),
-            )
-            .child(
-                div()
-                    .id("radio-volume")
-                    .w(px(110.))
-                    .tooltip(|window, cx| Tooltip::new("Volume").build(window, cx))
-                    .tooltip_show_delay(crate::TOOLTIP_DELAY)
-                    .child(Slider::new(&self.radio.volume).accessibility_label("Radio volume")),
-            );
-        // One line, always there, so nothing under it moves: where the
-        // track is in the playlist, what is happening, or what went wrong.
-        let (line, busy, failed) = match status {
-            Status::Failed => (error.unwrap_or_else(|| "Stopped".to_string()), false, true),
-            Status::Loading => ("Opening the track…".to_string(), true, false),
-            Status::Buffering => ("Buffering…".to_string(), true, false),
-            Status::Paused => (
-                place.map_or("Paused".to_string(), |place| format!("{place} · Paused")),
-                false,
-                false,
-            ),
-            Status::Playing => (place.unwrap_or_else(|| "Playing".to_string()), false, false),
-            Status::Off => (place.unwrap_or_default(), false, false),
-        };
         let status_line = h_flex()
             .id("radio-status")
             .h(px(16.))
@@ -653,32 +597,106 @@ impl SuperGitApp {
             .when(failed, |el| {
                 el.child(Icon::new(IconName::TriangleAlert).xsmall())
             })
-            .child(div().min_w_0().truncate().child(line.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(line.clone()))
+            .when_some(time, |el, time| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child(time),
+                )
+            })
             .when(failed, |el| {
                 el.tooltip(move |window, cx| Tooltip::new(line.clone()).build(window, cx))
                     .tooltip_show_delay(crate::TOOLTIP_DELAY)
             });
+        let playing = matches!(
+            status,
+            Status::Playing | Status::Buffering | Status::Loading
+        );
+        let controls = h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                Button::new("radio-previous")
+                    .icon(IconName::SkipBack)
+                    .small()
+                    .ghost()
+                    .disabled(!has_tracks)
+                    .tooltip("Previous track, or this one from its start")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.radio.radio.update(cx, |radio, cx| radio.previous(cx));
+                    })),
+            )
+            .child(
+                Button::new("radio-play")
+                    .icon(if playing {
+                        IconName::Pause
+                    } else {
+                        IconName::Play
+                    })
+                    .primary()
+                    .rounded_full()
+                    .disabled(!can_play)
+                    .tooltip(match status {
+                        Status::Playing | Status::Buffering | Status::Loading => "Pause",
+                        Status::Paused => "Go on playing",
+                        Status::Off | Status::Failed if can_play => "Play the radio",
+                        _ => "Nothing to play: add links in Settings ▸ Radio",
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.radio.radio.update(cx, |radio, cx| radio.toggle(cx));
+                    })),
+            )
+            .child(
+                Button::new("radio-next")
+                    .icon(IconName::SkipForward)
+                    .small()
+                    .ghost()
+                    .disabled(!has_tracks)
+                    .tooltip("Next track")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.radio.radio.update(cx, |radio, cx| radio.next(cx));
+                    })),
+            )
+            .child(div().flex_1().min_w_2())
+            .child(
+                Icon::new(if volume == 0. {
+                    IconName::VolumeX
+                } else {
+                    IconName::Volume2
+                })
+                .small()
+                .flex_none()
+                .text_color(theme.muted_foreground),
+            )
+            .child(
+                div()
+                    .id("radio-volume")
+                    .w(px(80.))
+                    .min_w(px(32.))
+                    .tooltip(|window, cx| Tooltip::new("Volume").build(window, cx))
+                    .tooltip_show_delay(crate::TOOLTIP_DELAY)
+                    .child(Slider::new(&self.radio.volume).accessibility_label("Radio volume")),
+            )
+            .child(self.render_radio_playlist_button(cx));
         let full_title = SharedString::from(title.clone());
         v_flex()
-            .flex_none()
-            .px_4()
-            .pt_4()
-            .pb_3()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme.border)
+            .px_3()
+            .pt_2p5()
+            .pb_2()
+            .gap_1()
             .child(
                 v_flex()
                     .id("radio-now")
                     .min_w_0()
-                    .gap_0p5()
                     .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
                     .tooltip_show_delay(crate::TOOLTIP_DELAY)
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_base()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if now.is_some() {
                                 theme.foreground
@@ -687,155 +705,48 @@ impl SuperGitApp {
                             })
                             .child(title),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .h(px(16.))
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(subtitle),
-                    ),
+                    .child(status_line),
             )
-            .child(v_flex().gap_0p5().child(progress).child(times))
+            .child(progress)
             .child(controls)
-            .child(status_line)
             .into_any_element()
     }
 
-    /// The playlist: each link's title, then its tracks.
-    fn render_radio_playlist(
-        &self,
-        theme: &gpui_kit::component::Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        /// A link as the list shows it, read before the rows take `cx`.
-        struct Shown {
-            link: String,
-            heading: String,
-            count: Option<usize>,
-            listed: bool,
-            loading: bool,
-            error: Option<String>,
-            /// Each track, whether it is on (and the radio's status), why it
-            /// failed.
-            tracks: Vec<(Track, Option<Status>, Option<String>)>,
-        }
-        let radio = self.radio.radio.read(cx);
-        let status = radio.status();
-        let shown: Vec<Shown> = radio
-            .sources()
-            .iter()
-            .map(|source| {
-                let tracks = source.listing.as_ref().map(|l| l.tracks.as_slice());
-                Shown {
-                    link: source.link.clone(),
-                    heading: match &source.listing {
-                        Some(listing) => listing.title.clone(),
-                        None => source.link.clone(),
-                    },
-                    count: tracks.map(<[Track]>::len),
-                    listed: source.listing.is_some(),
-                    loading: source.loading,
-                    error: source.error.clone(),
-                    tracks: tracks
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|track| {
-                            (
-                                track.clone(),
-                                radio.is_now(&source.link, track).then_some(status),
-                                radio.failure(track).map(str::to_string),
-                            )
-                        })
-                        .collect(),
-                }
+    /// The playlist's button and its popover, above the player.
+    fn render_radio_playlist_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = cx.entity().downgrade();
+        let radio = self.radio.radio.clone();
+        let scroll = self.radio.scroll.clone();
+        let scroll_to_now = self.radio.scroll_to_now.clone();
+        let on_change = app.clone();
+        let open = self.radio.playlist_open;
+        Popover::new("radio-playlist")
+            .anchor(Anchor::BottomRight)
+            .open(open)
+            .on_open_change(move |open, _, cx| {
+                let open = *open;
+                on_change
+                    .update(cx, |this, cx| this.set_radio_playlist_open(open, cx))
+                    .ok();
             })
-            .collect();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        let mut number = 0;
-        for (source_ix, source) in shown.into_iter().enumerate() {
-            let link = SharedString::from(source.link.clone());
-            rows.push(
-                h_flex()
-                    .id(("radio-source", source_ix))
-                    .px_3()
-                    .pt_3()
-                    .pb_1()
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .tooltip(move |window, cx| Tooltip::new(link.clone()).build(window, cx))
-                    .tooltip_show_delay(crate::TOOLTIP_DELAY)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(source.heading),
-                    )
-                    .when_some(source.count, |el, count| {
-                        el.child(div().flex_none().child(format!(
-                            "· {count} track{}",
-                            if count == 1 { "" } else { "s" }
-                        )))
-                    })
-                    .child(div().flex_1())
-                    .when(source.loading, |el| {
-                        el.child(Spinner::new().xsmall().color(theme.muted_foreground))
-                    })
-                    .into_any_element(),
-            );
-            if let Some(error) = &source.error {
-                rows.push(
-                    h_flex()
-                        .px_3()
-                        .pb_1()
-                        .gap_1p5()
-                        .items_start()
-                        .text_xs()
-                        .text_color(theme.danger)
-                        .child(Icon::new(IconName::TriangleAlert).xsmall().mt(px(2.)))
-                        .child(div().min_w_0().child(if source.listed {
-                            format!("Could not list it again: {error}")
-                        } else {
-                            format!("Could not list it: {error}")
-                        }))
-                        .into_any_element(),
-                );
-            } else if !source.listed && source.loading {
-                rows.push(
-                    div()
-                        .px_3()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Listing its tracks…")
-                        .into_any_element(),
-                );
-            }
-            for (track, on, failure) in source.tracks {
-                number += 1;
-                rows.push(radio_row(
-                    number,
-                    &source.link,
-                    track,
-                    on,
-                    failure,
-                    theme,
-                    cx,
-                ));
-            }
-        }
-        div()
-            .id("radio-playlist")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.radio.scroll)
-            .child(v_flex().pb_3().children(rows))
-            .into_any_element()
+            .trigger(
+                Button::new("radio-playlist-button")
+                    .icon(IconName::ListMusic)
+                    .small()
+                    .ghost()
+                    .flex_none()
+                    .selected(open)
+                    .tooltip(if open {
+                        "Hide the playlist"
+                    } else {
+                        "Show the playlist: each link's tracks"
+                    }),
+            )
+            .p_0()
+            .overflow_hidden()
+            .content(move |_, window, cx| {
+                radio_playlist(&radio, &scroll, &scroll_to_now, &app, window, cx)
+            })
     }
 }
 
@@ -849,6 +760,224 @@ fn open_radio_settings(cx: &mut Context<SuperGitApp>) {
     });
 }
 
+/// The playlist popover: a bar (Reload, Settings), then each link's title
+/// and its tracks.
+fn radio_playlist(
+    radio: &Entity<Radio>,
+    scroll: &ScrollHandle,
+    scroll_to_now: &Cell<bool>,
+    app: &WeakEntity<SuperGitApp>,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    /// A link as the list shows it, read before the rows are built.
+    struct Shown {
+        link: String,
+        heading: String,
+        count: Option<usize>,
+        listed: bool,
+        loading: bool,
+        error: Option<String>,
+        /// Each track, whether it is on (and the radio's status), why it
+        /// failed.
+        tracks: Vec<(Track, Option<Status>, Option<String>)>,
+    }
+    let theme = cx.theme().clone();
+    let state = radio.read(cx);
+    let status = state.status();
+    let listing = state.listing();
+    let total = state.track_count();
+    let tools_ready = state.tools().is_some_and(sg_radio::Tools::ready);
+    let shown: Vec<Shown> = state
+        .sources()
+        .iter()
+        .map(|source| {
+            let tracks = source.listing.as_ref().map(|l| l.tracks.as_slice());
+            Shown {
+                link: source.link.clone(),
+                heading: match &source.listing {
+                    Some(listing) => listing.title.clone(),
+                    None => source.link.clone(),
+                },
+                count: tracks.map(<[Track]>::len),
+                listed: source.listing.is_some(),
+                loading: source.loading,
+                error: source.error.clone(),
+                tracks: tracks
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|track| {
+                        (
+                            track.clone(),
+                            state.is_now(&source.link, track).then_some(status),
+                            state.failure(track).map(str::to_string),
+                        )
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    let bar = toolbar(&theme)
+        .gap_2()
+        .child(
+            Icon::new(IconName::ListMusic)
+                .small()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Playlist"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                    "{total} track{}",
+                    if total == 1 { "" } else { "s" }
+                )),
+        )
+        .child(div().flex_1())
+        .child({
+            let radio = radio.clone();
+            Button::new("radio-reload")
+                .icon(IconName::RefreshCw)
+                .small()
+                .ghost()
+                .loading(listing)
+                .disabled(!tools_ready || listing)
+                .tooltip(if !tools_ready {
+                    "yt-dlp lists the links: install it first"
+                } else if listing {
+                    "Listing the links' tracks…"
+                } else {
+                    "List the links' tracks again from YouTube"
+                })
+                .on_click(move |_, _, cx| radio.update(cx, |radio, cx| radio.reload(cx)))
+        })
+        .child({
+            let app = app.clone();
+            Button::new("radio-edit")
+                .icon(IconName::Settings)
+                .small()
+                .ghost()
+                .tooltip("Edit the playlist in Settings")
+                .on_click(move |_, _, cx| {
+                    let app = app.clone();
+                    app.update(cx, |this, cx| this.set_radio_playlist_open(false, cx))
+                        .ok();
+                    cx.defer(move |cx| {
+                        settings_window::open(app, Some(settings_window::Page::Radio), true, cx);
+                    });
+                })
+        });
+    let mut rows: Vec<AnyElement> = Vec::new();
+    let mut now_row = None;
+    let mut number = 0;
+    for (source_ix, source) in shown.into_iter().enumerate() {
+        let link = SharedString::from(source.link.clone());
+        rows.push(
+            h_flex()
+                .id(("radio-source", source_ix))
+                .px_3()
+                .pt_3()
+                .pb_1()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .tooltip(move |window, cx| Tooltip::new(link.clone()).build(window, cx))
+                .tooltip_show_delay(crate::TOOLTIP_DELAY)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(source.heading),
+                )
+                .when_some(source.count, |el, count| {
+                    el.child(div().flex_none().child(format!(
+                        "· {count} track{}",
+                        if count == 1 { "" } else { "s" }
+                    )))
+                })
+                .child(div().flex_1())
+                .when(source.loading, |el| {
+                    el.child(Spinner::new().xsmall().color(theme.muted_foreground))
+                })
+                .into_any_element(),
+        );
+        if let Some(error) = &source.error {
+            rows.push(
+                h_flex()
+                    .px_3()
+                    .pb_1()
+                    .gap_1p5()
+                    .items_start()
+                    .text_xs()
+                    .text_color(theme.danger)
+                    .child(Icon::new(IconName::TriangleAlert).xsmall().mt(px(2.)))
+                    .child(div().min_w_0().child(if source.listed {
+                        format!("Could not list it again: {error}")
+                    } else {
+                        format!("Could not list it: {error}")
+                    }))
+                    .into_any_element(),
+            );
+        } else if !source.listed {
+            rows.push(
+                div()
+                    .px_3()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if source.loading {
+                        "Listing its tracks…"
+                    } else {
+                        "Not listed yet"
+                    })
+                    .into_any_element(),
+            );
+        }
+        for (track, on, failure) in source.tracks {
+            number += 1;
+            if on.is_some() {
+                now_row = Some(rows.len());
+            }
+            rows.push(radio_row(
+                number,
+                &source.link,
+                track,
+                on,
+                failure,
+                radio,
+                &theme,
+            ));
+        }
+    }
+    if scroll_to_now.take()
+        && let Some(row) = now_row
+    {
+        scroll.scroll_to_item(row);
+    }
+    let height = (window.viewport_size().height.as_f32() - 240.).clamp(160., 480.);
+    v_flex()
+        .w(px(PLAYLIST_WIDTH))
+        .child(bar)
+        .child(
+            div()
+                .id("radio-playlist")
+                .max_h(px(height))
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .pb_2()
+                .children(rows),
+        )
+        .into_any_element()
+}
+
 /// A track of the playlist: its number (or what it is doing when it is
 /// on), title and channel, length; a click plays it.
 fn radio_row(
@@ -857,8 +986,8 @@ fn radio_row(
     track: Track,
     on: Option<Status>,
     failure: Option<String>,
+    radio: &Entity<Radio>,
     theme: &gpui_kit::component::Theme,
-    cx: &mut Context<SuperGitApp>,
 ) -> AnyElement {
     let mark: AnyElement = match (on, &failure) {
         (Some(Status::Playing), _) => Icon::new(IconName::AudioLines)
@@ -887,7 +1016,7 @@ fn radio_row(
         Some(why) => format!("{}\nDid not play: {why}", track.title),
         None => track.title.clone(),
     };
-    let (link, played) = (link.to_string(), track.clone());
+    let (link, played, radio) = (link.to_string(), track.clone(), radio.clone());
     let track = &track;
     h_flex()
         .id(SharedString::from(format!("radio-track-{number}")))
@@ -900,11 +1029,9 @@ fn radio_row(
         .when(on.is_none(), |el| el.hover(|el| el.bg(theme.list_hover)))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         .tooltip_show_delay(crate::TOOLTIP_DELAY)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.radio
-                .radio
-                .update(cx, |radio, cx| radio.play_track(&link, &played, cx));
-        }))
+        .on_click(move |_, _, cx| {
+            radio.update(cx, |radio, cx| radio.play_track(&link, &played, cx));
+        })
         .child(
             div()
                 .flex_none()

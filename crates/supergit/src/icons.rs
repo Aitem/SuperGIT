@@ -97,8 +97,9 @@ gpui_kit::assets::icon_assets!(
         CircleDot,
         // Renaming an issue.
         Pencil,
-        // The radio: its square (off, playing) and its player.
+        // The radio: its player, its playlist and the rail's square.
         Music,
+        ListMusic,
         AudioLines,
         SkipBack,
         SkipForward,
@@ -200,6 +201,7 @@ mod tests {
             IconName::Pencil,
             // The radio.
             IconName::Music,
+            IconName::ListMusic,
             IconName::AudioLines,
             IconName::Play,
             IconName::Pause,

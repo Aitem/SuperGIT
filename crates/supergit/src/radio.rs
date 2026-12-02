@@ -1,12 +1,13 @@
 //! The radio: the links of Settings ▸ Radio (YouTube videos, playlists,
 //! mixes), their tracks listed by yt-dlp and played by mpv (`sg_radio`).
 //! One for the app: it keeps playing whatever project or worktree is on
-//! screen. The right rail's note shows its state; its panel plays it.
+//! screen. The sidebar's foot plays it (`app/radio.rs`).
 //!
-//! The radio stays idle until it is wanted (its panel shows, or Play): then
-//! it looks for mpv and yt-dlp, reads the listings it saved before
-//! (`radio.json`: instant on the next start, refreshed after a week) and
-//! lists the links it has none for. mpv starts with the first track.
+//! The player on screen reads the listings saved before (`radio.json`:
+//! the tracks and the one played last, so it names what Play plays); the
+//! rest waits until the radio is wanted (Play, the playlist): then it looks
+//! for mpv and yt-dlp and lists the links it has none for (saved ones again
+//! after a week). mpv starts with the first track.
 //! A track that ends moves on to the next one, the last back to the first;
 //! one that fails is skipped (and again on later passes), until several fail
 //! in a row.
@@ -85,7 +86,7 @@ enum Phase {
 pub struct Radio {
     links: Vec<String>,
     sources: Vec<Source>,
-    /// Asked for (panel shown, Play): look for the tools, list the links.
+    /// Asked for (Play, the playlist): look for the tools, list the links.
     active: bool,
     /// mpv and yt-dlp, once looked for.
     tools: Option<Tools>,
@@ -113,10 +114,9 @@ pub struct Radio {
     failed_in_a_row: usize,
     /// mpv's last error since the track started: yt-dlp's reason.
     last_log: Option<String>,
-    /// Play the first track as soon as one is listed.
+    /// Play as soon as the tools are known and a track is listed.
     play_when_ready: bool,
-    /// Changes but the clock's: the app redraws for those even when the
-    /// panel is hidden (the rail shows them).
+    /// Changes but the clock's (the settings window follows those).
     revision: u64,
 }
 
@@ -155,6 +155,8 @@ impl Radio {
 
     pub fn status(&self) -> Status {
         match self.phase {
+            // Play waits for the tools or for a listing.
+            Phase::Stopped if self.play_when_ready => Status::Loading,
             Phase::Stopped if self.error.is_some() => Status::Failed,
             Phase::Stopped => Status::Off,
             Phase::Loading => Status::Loading,
@@ -235,6 +237,18 @@ impl Radio {
             .position(|(link, track)| link == now.link && track.id == now.track.id)
     }
 
+    /// The tracks listed, across every link.
+    pub fn track_count(&self) -> usize {
+        self.tracks().count()
+    }
+
+    /// Play has something to start from: a track, or a link to list.
+    pub fn can_play(&self) -> bool {
+        self.now.is_some()
+            || self.tracks().next().is_some()
+            || self.links.iter().any(|link| sg_radio::is_link(link))
+    }
+
     /// `now` is this track.
     pub fn is_now(&self, link: &str, track: &Track) -> bool {
         self.now
@@ -244,11 +258,10 @@ impl Radio {
 
     // ---- getting ready ------------------------------------------------------
 
-    /// The radio is wanted: look for the tools, read the saved listings and
-    /// list the rest. Cheap once done (called from `render`).
-    pub fn activate(&mut self, cx: &mut Context<Self>) {
-        self.active = true;
-        self.know_tools(cx);
+    /// The player shows: read the saved listings and the last track, so
+    /// it names what Play plays. Nothing else runs until the radio is
+    /// wanted. Cheap once done (called from `render`).
+    pub fn show(&mut self, cx: &mut Context<Self>) {
         if self.saved.is_none() && !self.reading {
             self.reading = true;
             cx.spawn(async move |this, cx| {
@@ -257,6 +270,18 @@ impl Radio {
             })
             .detach();
         }
+    }
+
+    /// The radio is wanted: look for the tools, read the saved listings and
+    /// list the rest. Cheap once done (called from `render`).
+    pub fn activate(&mut self, cx: &mut Context<Self>) {
+        if !self.active {
+            self.active = true;
+            // Links added while it was idle.
+            self.list_missing(false, cx);
+        }
+        self.know_tools(cx);
+        self.show(cx);
     }
 
     /// Looks for mpv and yt-dlp, unless they are known.
@@ -321,6 +346,7 @@ impl Radio {
         }
         self.saved = Some(saved);
         self.list_missing(false, cx);
+        self.play_if_wanted(cx);
         self.changed(cx);
     }
 
@@ -441,14 +467,24 @@ impl Radio {
         self.changed(cx);
     }
 
-    /// Play was asked for before there was a track or the tools were known.
+    /// Play was asked for before there was a track or the tools were known:
+    /// play once both are there, or say why it cannot.
     fn play_if_wanted(&mut self, cx: &mut Context<Self>) {
-        if !self.play_when_ready || self.phase != Phase::Stopped || self.tools.is_none() {
+        if !self.play_when_ready || self.phase != Phase::Stopped || self.saved.is_none() {
+            return;
+        }
+        let Some(tools) = &self.tools else { return };
+        if !tools.ready() {
+            self.play_when_ready = false;
+            self.error = Some(format!("The radio needs {}", tools.missing().join(" and ")));
             return;
         }
         if let Some(next) = self.next_up() {
             self.play_when_ready = false;
             self.play(next, cx);
+        } else if !self.listing() {
+            self.play_when_ready = false;
+            self.error = Some("No link of the playlist lists a track".to_string());
         }
     }
 
@@ -464,18 +500,26 @@ impl Radio {
 
     // ---- playing ------------------------------------------------------------
 
-    /// Play, or pause (the panel's big button, the menu).
+    /// Play, or pause (the player's big button, the rail's, the menu).
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
         match self.phase {
             Phase::Loading | Phase::Playing => {
                 let paused = !self.paused;
                 self.set_paused(paused, cx);
             }
+            // Waiting to play: not any more.
+            Phase::Stopped if self.play_when_ready => {
+                self.play_when_ready = false;
+                self.changed(cx);
+            }
             Phase::Stopped => match self.next_up() {
                 Some(now) => self.play(now, cx),
                 None => {
+                    self.error = None;
                     self.play_when_ready = true;
                     self.activate(cx);
+                    self.play_if_wanted(cx);
+                    self.changed(cx);
                 }
             },
         }
@@ -507,6 +551,7 @@ impl Radio {
 
     fn play(&mut self, now: Now, cx: &mut Context<Self>) {
         self.activate(cx);
+        self.play_when_ready = false;
         self.error = None;
         self.position = 0.;
         self.duration = now.track.duration;
@@ -990,6 +1035,19 @@ mod tests {
         assert_eq!(radio.index_of(&now), Some(2));
         assert_eq!(radio.source_title("https://b"), Some("B"));
         assert_eq!(radio.status(), Status::Off);
+    }
+
+    #[test]
+    fn a_play_that_waits_reads_as_loading() {
+        // Nothing listed yet: Play lists the link first.
+        let mut radio = Radio::new(vec!["https://a".into()], 50.);
+        assert!(radio.can_play());
+        assert_eq!(radio.status(), Status::Off);
+        radio.error = Some("an earlier failure".into());
+        radio.play_when_ready = true;
+        assert_eq!(radio.status(), Status::Loading);
+        // Not a link: nothing to list, nothing to play.
+        assert!(!Radio::new(vec!["youtu.be/a".into()], 50.).can_play());
     }
 
     #[test]
