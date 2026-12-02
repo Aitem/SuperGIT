@@ -1,0 +1,1388 @@
+//! The Files panel (`ReviewTab::Files`, `MOD-shift-e`): the worktree's
+//! files as a folder tree — what Git tracks and the untracked files it does
+//! not ignore (`sg_git::list_files`) — searchable by path. A file picked in
+//! it opens right of it, as a diff beside its file list (the bar's first
+//! button hides the tree), read-only: code with syntax colors and line
+//! numbers in gpui-kit's `Editor` (selection, `MOD-f` search), Markdown
+//! rendered with its source a click away. Changed files carry their status
+//! letter, folders that hold changes a dot.
+//!
+//! While the panel is on screen the listing and the shown file are read
+//! again at every poll, so an agent's edits show up (the code keeps its
+//! scroll). Per worktree, the open folders and the shown file are saved
+//! (`WorktreeView::browser_dirs`, `browser_file`).
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::text::TextView;
+use sg_git::{FileKind, WorktreeFile};
+
+use super::tree_menus::{copy_item, item};
+use super::*;
+use crate::file_tree::Tree;
+
+/// Larger files are not shown: the editor handles about 50k lines.
+const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+/// Git's test for binary content: a NUL among the first bytes.
+const BINARY_PROBE: usize = 8000;
+/// Worktrees whose last listing is kept besides the shown one: switching
+/// back to them shows their tree at once (then lists again).
+const CACHED_LISTINGS: usize = 6;
+
+actions!(
+    supergit,
+    [
+        /// Show or hide the Files panel (`MOD-shift-e`).
+        ToggleFiles
+    ]
+);
+
+struct Listing {
+    files: Vec<WorktreeFile>,
+    truncated: bool,
+    tree: Tree,
+}
+
+/// The tree's rows on screen and the query they were built for; built
+/// again when the listing, the open folders or the query change.
+struct Rows {
+    query: String,
+    rows: Vec<TreeRow>,
+    /// Files matching the query (`None` without one).
+    matched: Option<usize>,
+}
+
+/// A file's size and modification time as read: another stamp on disk
+/// means it changed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+enum Content {
+    Text {
+        text: SharedString,
+        /// The language as syntect names it; `None`: plain text.
+        language: Option<&'static str>,
+    },
+    Binary {
+        size: u64,
+    },
+    TooLarge {
+        size: u64,
+    },
+    /// A submodule's checkout (or another folder).
+    Folder,
+}
+
+struct Read {
+    stamp: Stamp,
+    content: Content,
+}
+
+/// The file shown under the tree.
+struct Shown {
+    worktree: PathBuf,
+    path: String,
+    read: LoadState<Arc<Read>>,
+    /// When it was last read or found unchanged; `None`: due.
+    checked_at: Option<Instant>,
+}
+
+pub(super) struct Browser {
+    /// Filters the tree by path.
+    search: Entity<InputState>,
+    listing: LoadState<Arc<Listing>>,
+    /// The last listing of other worktrees, the most recent last.
+    cached: Vec<(PathBuf, Arc<Listing>)>,
+    /// The worktree `listing` lists.
+    listed: Option<PathBuf>,
+    /// When the listing was last asked for; `None`: due.
+    listed_at: Option<Instant>,
+    list_task: Option<Task<()>>,
+    rows: Option<Rows>,
+    /// The query the list was last scrolled for: another starts at the top.
+    scrolled_for: String,
+    /// The shown file changed: scroll its row into view once the rows are
+    /// built.
+    reveal: bool,
+    /// Paths of changed files and their state; folders holding any.
+    marks: HashMap<String, FileState>,
+    changed_dirs: HashSet<String>,
+    scroll: UniformListScrollHandle,
+    shown: Option<Shown>,
+    read_task: Option<Task<()>>,
+    /// The code of the shown file, read-only.
+    editor: Entity<EditorState>,
+    /// What the editor holds: the worktree, the path and the stamp it was
+    /// filled from.
+    in_editor: Option<(PathBuf, String, Stamp)>,
+    /// Markdown shows as its source rather than rendered.
+    markdown_source: bool,
+    /// Long lines wrap in the code.
+    wrap: bool,
+    /// The tree over the shown file.
+    layout: Entity<ResizableState>,
+    /// The shown file's path in its bar: selectable, `cmd-c`.
+    path_selection: gpui_kit::base::TextSelectionHandle,
+    _subscription: Subscription,
+}
+
+impl Browser {
+    /// `focus`: the window's, which a selection in the path takes so
+    /// `cmd-c` reaches the window's copy (as the header's title does).
+    pub(super) fn new(
+        window: &mut Window,
+        focus: &FocusHandle,
+        cx: &mut Context<SuperGitApp>,
+    ) -> Self {
+        let search = cx.new(|cx| {
+            let search = InputState::new(window, cx).placeholder("Search files by path");
+            // `SUPERGIT_DEBUG_FILES_SEARCH=<query>` (screenshot builds)
+            // starts with that query.
+            #[cfg(feature = "screenshot")]
+            let search = match std::env::var("SUPERGIT_DEBUG_FILES_SEARCH") {
+                Ok(query) => search.default_value(query),
+                Err(_) => search,
+            };
+            search
+        });
+        let subscription = cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        let editor = cx.new(|cx| EditorState::new(window, cx).folding(false));
+        let path_selection = gpui_kit::base::TextSelectionHandle::new("", cx);
+        path_selection.focus_with(
+            {
+                let focus = focus.clone();
+                move |window, cx| window.focus(&focus, cx)
+            },
+            cx,
+        );
+        Self {
+            search,
+            listing: LoadState::Loading,
+            cached: Vec::new(),
+            listed: None,
+            listed_at: None,
+            list_task: None,
+            rows: None,
+            scrolled_for: String::new(),
+            reveal: false,
+            marks: HashMap::new(),
+            changed_dirs: HashSet::new(),
+            scroll: UniformListScrollHandle::new(),
+            shown: None,
+            read_task: None,
+            editor,
+            in_editor: None,
+            markdown_source: false,
+            wrap: false,
+            layout: cx.new(|_| ResizableState::default()),
+            path_selection,
+            _subscription: subscription,
+        }
+    }
+
+    /// Another project: nothing listed or shown is its.
+    pub(super) fn reset(&mut self, cx: &mut App) {
+        self.listing = LoadState::Loading;
+        self.cached.clear();
+        self.listed = None;
+        self.listed_at = None;
+        self.list_task = None;
+        self.rows = None;
+        self.shown = None;
+        self.read_task = None;
+        self.in_editor = None;
+        self.layout = cx.new(|_| ResizableState::default());
+    }
+
+    /// Refresh: list and read again at once.
+    pub(super) fn invalidate(&mut self) {
+        self.listed_at = None;
+        if let Some(shown) = &mut self.shown {
+            shown.checked_at = None;
+        }
+    }
+}
+
+impl SuperGitApp {
+    /// Shows or hides the Files panel (`MOD-shift-e`).
+    pub(super) fn toggle_files_panel(
+        &mut self,
+        _: &ToggleFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_review(ReviewTab::Files, window, cx);
+    }
+
+    // ---- loading -----------------------------------------------------------
+
+    /// Lists the worktree's files and reads the shown file when they are
+    /// missing or due (a poll's time has passed). Cheap otherwise; called
+    /// on every render of the panel and after every poll.
+    pub(super) fn ensure_files(&mut self, cx: &mut Context<Self>) {
+        if self.tab != ReviewTab::Files || !self.review_shown() || self.repo.is_none() {
+            return;
+        }
+        let Some(worktree) = self.selected.clone() else {
+            return;
+        };
+        #[cfg(feature = "screenshot")]
+        self.debug_file_once(&worktree, cx);
+        let browser = &mut self.browser;
+        if browser.listed.as_ref() != Some(&worktree) {
+            // The one it leaves is kept; the one it shows starts from its
+            // last listing, if kept.
+            if let (Some(left), Some(listing)) = (browser.listed.take(), browser.listing.value()) {
+                browser.cached.retain(|(path, _)| *path != left);
+                browser.cached.push((left, listing.clone()));
+                if browser.cached.len() > CACHED_LISTINGS {
+                    browser.cached.remove(0);
+                }
+            }
+            browser.listing = match browser
+                .cached
+                .iter()
+                .position(|(path, _)| *path == worktree)
+            {
+                Some(ix) => LoadState::Ready(browser.cached.remove(ix).1),
+                None => LoadState::Loading,
+            };
+            browser.listed = Some(worktree.clone());
+            browser.listed_at = None;
+            browser.list_task = None;
+            browser.rows = None;
+            browser.scroll = UniformListScrollHandle::new();
+        }
+        let due = browser
+            .listed_at
+            .is_none_or(|at| at.elapsed() >= POLL_INTERVAL);
+        if due && browser.list_task.is_none() {
+            self.list_worktree_files(worktree.clone(), cx);
+        }
+
+        let Some(path) = self.browser_file(&worktree) else {
+            self.browser.shown = None;
+            self.browser.read_task = None;
+            return;
+        };
+        let browser = &mut self.browser;
+        let same = browser
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.worktree == worktree && shown.path == path);
+        if !same {
+            browser.shown = Some(Shown {
+                worktree,
+                path,
+                read: LoadState::Loading,
+                checked_at: None,
+            });
+            browser.read_task = None;
+            browser.reveal = true;
+        }
+        let due = browser.shown.as_ref().is_some_and(|shown| {
+            shown
+                .checked_at
+                .is_none_or(|at| at.elapsed() >= POLL_INTERVAL)
+        });
+        if due && browser.read_task.is_none() {
+            self.read_shown_file(cx);
+        }
+    }
+
+    fn list_worktree_files(&mut self, worktree: PathBuf, cx: &mut Context<Self>) {
+        let previous = self.browser.listing.value().cloned();
+        self.browser.list_task = Some(cx.spawn(async move |this, cx| {
+            let dir = worktree.clone();
+            // `None`: the same files as `previous` (no tree to build).
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let listing = sg_git::list_files(&dir).map_err(model::git_error_message)?;
+                    if previous.is_some_and(|old| {
+                        old.truncated == listing.truncated && old.files == listing.files
+                    }) {
+                        return Ok(None);
+                    }
+                    let tree = Tree::new(
+                        listing
+                            .files
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, file)| (ix, file.path.as_str())),
+                    );
+                    Ok::<_, String>(Some(Listing {
+                        files: listing.files,
+                        truncated: listing.truncated,
+                        tree,
+                    }))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.browser.listed.as_ref() != Some(&worktree) {
+                    return;
+                }
+                let browser = &mut this.browser;
+                browser.list_task = None;
+                browser.listed_at = Some(Instant::now());
+                match result {
+                    // The same files: the rows on screen stay.
+                    Ok(None) => match &browser.listing {
+                        LoadState::Failed {
+                            previous: Some(listing),
+                            ..
+                        } => browser.listing = LoadState::Ready(listing.clone()),
+                        _ => return,
+                    },
+                    Ok(Some(listing)) => browser.listing = LoadState::Ready(Arc::new(listing)),
+                    Err(error) => {
+                        let previous = browser.listing.value().cloned();
+                        browser.listing = LoadState::Failed { error, previous };
+                    }
+                }
+                browser.rows = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Reads the shown file, unless its stamp on disk is the one read.
+    fn read_shown_file(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = &self.browser.shown else {
+            return;
+        };
+        let (worktree, path) = (shown.worktree.clone(), shown.path.clone());
+        let known = shown.read.value().map(|read| read.stamp);
+        let file = worktree.join(&path);
+        let name = path.clone();
+        self.browser.read_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { read_file(&file, &name, known) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let browser = &mut this.browser;
+                let Some(shown) = browser
+                    .shown
+                    .as_mut()
+                    .filter(|shown| shown.worktree == worktree && shown.path == path)
+                else {
+                    return;
+                };
+                browser.read_task = None;
+                shown.checked_at = Some(Instant::now());
+                match result {
+                    Ok(None) => return,
+                    Ok(Some(read)) => shown.read = LoadState::Ready(Arc::new(read)),
+                    Err(error) => {
+                        let previous = shown.read.value().cloned();
+                        shown.read = LoadState::Failed { error, previous };
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    // ---- state ---------------------------------------------------------------
+
+    /// The file `worktree` shows under its tree.
+    fn browser_file(&self, worktree: &Path) -> Option<String> {
+        self.repository_view()
+            .worktrees
+            .get(worktree)?
+            .browser_file
+            .clone()
+    }
+
+    /// Changes the selected worktree's saved Files state.
+    fn update_browser_view(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut workspace::WorktreeView),
+    ) {
+        let Some(worktree) = self.selected.clone() else {
+            return;
+        };
+        let Some(view) = self.repository_view_mut() else {
+            return;
+        };
+        change(view.worktrees.entry(worktree).or_default());
+        self.queue_persist(cx);
+        self.ensure_files(cx);
+        cx.notify();
+    }
+
+    /// A click on a file: shows it under the tree; on the shown one, closes
+    /// it (as a commit in History does).
+    fn pick_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.update_browser_view(cx, |view| {
+            view.browser_file = if view.browser_file.as_deref() == Some(path.as_str()) {
+                None
+            } else {
+                Some(path)
+            };
+        });
+    }
+
+    fn close_file(&mut self, cx: &mut Context<Self>) {
+        self.update_browser_view(cx, |view| view.browser_file = None);
+    }
+
+    fn toggle_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        self.browser.rows = None;
+        self.update_browser_view(cx, |view| {
+            if !view.browser_dirs.remove(&path) {
+                view.browser_dirs.insert(path);
+            }
+        });
+    }
+
+    fn collapse_folders(&mut self, cx: &mut Context<Self>) {
+        self.browser.rows = None;
+        self.update_browser_view(cx, |view| view.browser_dirs.clear());
+    }
+
+    /// Builds the rows for the listing, the open folders and the query when
+    /// they changed since the last build.
+    fn update_browser_rows(&mut self, worktree: &Path, cx: &App) {
+        let query = self.browser.search.read(cx).value().trim().to_string();
+        if self
+            .browser
+            .rows
+            .as_ref()
+            .is_some_and(|rows| rows.query == query)
+        {
+            return;
+        }
+        let Some(listing) = self.browser.listing.value().cloned() else {
+            self.browser.rows = None;
+            return;
+        };
+        let rows = if query.is_empty() {
+            let open = self
+                .repository_view()
+                .worktrees
+                .get(worktree)
+                .map(|view| &view.browser_dirs);
+            Rows {
+                rows: listing
+                    .tree
+                    .rows(&|path| open.is_some_and(|open| open.contains(path))),
+                query,
+                matched: None,
+            }
+        } else {
+            // While searching, every folder holding a match is open.
+            let matches: Vec<(usize, &str)> = listing
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(_, file)| file_tree::matches(&file.path, &query))
+                .map(|(ix, file)| (ix, file.path.as_str()))
+                .collect();
+            let matched = Some(matches.len());
+            Rows {
+                rows: Tree::new(matches).rows(&|_| true),
+                query,
+                matched,
+            }
+        };
+        if self.browser.scrolled_for != rows.query {
+            self.browser.scrolled_for = rows.query.clone();
+            self.browser.scroll = UniformListScrollHandle::new();
+        }
+        self.browser.rows = Some(rows);
+    }
+
+    /// Scrolls the tree to the shown file's row when the shown file has
+    /// changed (picked, restored): opening it splits the panel, which may
+    /// hide the row. A file in a closed folder stays out of sight.
+    fn reveal_shown_file(&mut self) {
+        let browser = &mut self.browser;
+        let (Some(rows), Some(listing)) = (&browser.rows, browser.listing.value()) else {
+            return;
+        };
+        if !std::mem::take(&mut browser.reveal) {
+            return;
+        }
+        let Some(path) = browser.shown.as_ref().map(|shown| shown.path.as_str()) else {
+            return;
+        };
+        let row = rows.rows.iter().position(|row| {
+            matches!(row, TreeRow::File { ix, .. }
+                if listing.files.get(*ix).is_some_and(|file| file.path == path))
+        });
+        if let Some(row) = row {
+            browser.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// The worktree's changed files and the folders holding them.
+    fn update_browser_marks(&mut self, info: &WorktreeInfo) {
+        let browser = &mut self.browser;
+        browser.marks.clear();
+        browser.changed_dirs.clear();
+        let Ok(status) = &info.status else {
+            return;
+        };
+        for file in &status.files {
+            browser.marks.insert(file.path.clone(), file.state());
+            let mut dir = file.path.as_str();
+            while let Some((parent, _)) = dir.rsplit_once('/') {
+                if !browser.changed_dirs.insert(parent.to_string()) {
+                    break;
+                }
+                dir = parent;
+            }
+        }
+    }
+
+    // ---- rendering ---------------------------------------------------------
+
+    /// The panel, laid out like a diff beside its file list (Changes, a
+    /// commit): the file's bar across the panel — its first button shows or
+    /// hides the tree, so it stays put — then the tree, keeping its saved
+    /// width, and right of it the file picked in it.
+    pub(super) fn render_files(
+        &mut self,
+        info: &WorktreeInfo,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_files(cx);
+        let tree_open = self.repository_view().files_tree_open;
+        let bar = self.render_file_bar(tree_open, cx);
+        let content = self.render_file_content(tree_open, window, cx);
+        let body = if tree_open {
+            let tree = self.render_file_tree(info, cx);
+            let max = (width - 180.).clamp(140., 600.);
+            h_resizable("files-layout")
+                .with_state(&self.browser.layout)
+                .on_resize(cx.listener(|this, state, _, cx| {
+                    this.remember_layout(LayoutPanel::Files, state, cx)
+                }))
+                .child(
+                    resizable_panel()
+                        .size(px(self.repository_view().files_width.min(max)))
+                        .size_range(px(140.)..px(max))
+                        .fixed()
+                        .child(tree),
+                )
+                .child(
+                    resizable_panel()
+                        .size_range(px(180.)..Pixels::MAX)
+                        .child(elastic(content)),
+                )
+                .into_any_element()
+        } else {
+            content
+        };
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .child(bar)
+            .child(v_flex().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    /// Shows or hides the tree beside the file.
+    fn toggle_file_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self.repository_view_mut() else {
+            return;
+        };
+        view.files_tree_open = !view.files_tree_open;
+        self.queue_persist(cx);
+        cx.notify();
+    }
+
+    /// The search bar over the tree, then its rows (only those on screen
+    /// are drawn: a repository may hold a hundred thousand files).
+    fn render_file_tree(&mut self, info: &WorktreeInfo, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        self.update_browser_rows(info.path(), cx);
+        self.reveal_shown_file();
+        self.update_browser_marks(info);
+        let searching = self
+            .browser
+            .rows
+            .as_ref()
+            .and_then(|rows| rows.matched)
+            .zip(self.browser.listing.value().map(|l| l.files.len()));
+        let any_open = self
+            .repository_view()
+            .worktrees
+            .get(info.path())
+            .is_some_and(|view| !view.browser_dirs.is_empty());
+        let bar = toolbar(&theme)
+            .gap_1()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.browser.search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        // In the field: the bar keeps its height.
+                        .when_some(searching, |input, (matched, total)| {
+                            input.suffix(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!("{matched} of {total}")),
+                            )
+                        }),
+                ),
+            )
+            .child(
+                Button::new("files-collapse")
+                    .icon(IconName::ChevronsDownUp)
+                    .small()
+                    .ghost()
+                    .disabled(!any_open)
+                    .tooltip(if any_open {
+                        "Close every folder"
+                    } else {
+                        "Every folder is closed"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.collapse_folders(cx))),
+            );
+        let column = v_flex().size_full().min_w_0().child(bar);
+        let listing = self.browser.listing.value().cloned();
+        let error = self.browser.listing.error().map(str::to_string);
+        let Some(listing) = listing else {
+            let notice = match &error {
+                Some(error) => self.render_data_notice("Files unavailable", Some(error), false, cx),
+                None => self.render_data_notice("Listing files…", None, false, cx),
+            };
+            return column.child(notice).into_any_element();
+        };
+        let stale = error.map(|error| {
+            self.render_data_notice(
+                "Files may be out of date — showing the last successful list",
+                Some(&error),
+                false,
+                cx,
+            )
+        });
+        let truncated = listing.truncated.then(|| {
+            div()
+                .flex_none()
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(format!("Showing the first {} files", sg_git::MAX_FILES))
+        });
+        let count = self.browser.rows.as_ref().map_or(0, |rows| rows.rows.len());
+        let body = if count == 0 {
+            div()
+                .p_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(if searching.is_some() {
+                    "No files match"
+                } else {
+                    "No files in this worktree"
+                })
+                .into_any_element()
+        } else {
+            uniform_list(
+                "files-tree",
+                count,
+                cx.processor(|this, range: Range<usize>, _, cx| this.render_file_rows(range, cx)),
+            )
+            .track_scroll(&self.browser.scroll)
+            .flex_1()
+            .min_h_0()
+            .pb_2()
+            .into_any_element()
+        };
+        column
+            .children(stale)
+            .children(truncated)
+            .child(v_flex().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    fn render_file_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = cx.theme().clone();
+        let (Some(rows), Some(listing), Some(worktree)) = (
+            self.browser.rows.as_ref(),
+            self.browser.listing.value().cloned(),
+            self.selected.clone(),
+        ) else {
+            return Vec::new();
+        };
+        let searching = rows.matched.is_some();
+        let shown = self.browser_file(&worktree);
+        let range = range.start.min(rows.rows.len())..range.end.min(rows.rows.len());
+        rows.rows[range.clone()]
+            .iter()
+            .zip(range)
+            .map(|(row, ix)| match row {
+                TreeRow::Dir {
+                    path,
+                    name,
+                    depth,
+                    collapsed,
+                    ..
+                } => {
+                    let changed = self.browser.changed_dirs.contains(path);
+                    let target = path.clone();
+                    let row = folder_row(ix, name, *depth, *collapsed, changed, searching, &theme)
+                        .when(!searching, |row| {
+                            row.on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_folder(target.clone(), cx)
+                            }))
+                        });
+                    self.file_menu_for(row, &worktree, path, cx)
+                }
+                TreeRow::File {
+                    ix: file,
+                    name,
+                    depth,
+                } => {
+                    let Some(entry) = listing.files.get(*file) else {
+                        return div().into_any_element();
+                    };
+                    let selected = shown.as_deref() == Some(entry.path.as_str());
+                    let mark = self.browser.marks.get(&entry.path).copied();
+                    let target = entry.path.clone();
+                    let row = file_row(ix, entry, name, *depth, selected, mark, &theme).on_click(
+                        cx.listener(move |this, _, _, cx| this.pick_file(target.clone(), cx)),
+                    );
+                    self.file_menu_for(row, &worktree, &entry.path, cx)
+                }
+            })
+            .collect()
+    }
+
+    /// A row's context menu: open, reveal, copy its path.
+    fn file_menu_for(
+        &self,
+        row: Stateful<Div>,
+        worktree: &Path,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let owner = cx.entity().downgrade();
+        let absolute = worktree.join(path);
+        let relative = path.to_string();
+        row.context_menu(move |menu, _, _| {
+            let (editor, reveal) = (absolute.clone(), absolute.clone());
+            menu.item(item(&owner, "Open in Editor", move |this, _, cx| {
+                let result = launch::open_in_editor(&editor);
+                this.report(result, "Opened in editor", cx);
+            }))
+            .item(item(
+                &owner,
+                format!("Reveal in {}", launch::FILE_MANAGER),
+                move |this, _, cx| {
+                    let result = launch::reveal_file(&reveal);
+                    this.report(result, &format!("Shown in {}", launch::FILE_MANAGER), cx);
+                },
+            ))
+            .separator()
+            .item(copy_item(
+                &owner,
+                "Copy Path",
+                Some(absolute.display().to_string()),
+                "Path copied",
+            ))
+            .item(copy_item(
+                &owner,
+                "Copy Relative Path",
+                Some(relative.clone()),
+                "Relative path copied",
+            ))
+        })
+        .into_any_element()
+    }
+
+    /// The bar across the panel: the tree's toggle, then the shown file's
+    /// path, view options, open and close.
+    fn render_file_bar(&self, tree_open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let toggle = Button::new("files-tree-toggle")
+            .icon(IconName::PanelLeft)
+            .xsmall()
+            .ghost()
+            .selected(tree_open)
+            .tooltip(if tree_open {
+                "Hide the file tree: the file takes the width"
+            } else {
+                "Show the file tree beside the file"
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_file_tree(cx)));
+        let bar = toolbar(&theme).w_full().min_w_0().gap_1().child(toggle);
+        let Some(shown) = &self.browser.shown else {
+            return bar.into_any_element();
+        };
+        let path = shown.path.clone();
+        let absolute = shown.worktree.join(&path);
+        let read = shown.read.value().cloned();
+        let markdown = is_markdown(&path);
+        let text = matches!(
+            read.as_deref(),
+            Some(Read {
+                content: Content::Text { text, .. },
+                ..
+            }) if !text.is_empty()
+        );
+        let rendered = markdown && !self.browser.markdown_source;
+        // The folders muted, the name in full color.
+        let name_start = path.rfind('/').map_or(0, |slash| slash + 1);
+        let highlights = vec![(
+            0..name_start,
+            HighlightStyle {
+                color: Some(theme.muted_foreground),
+                ..Default::default()
+            },
+        )];
+        let editor_path = absolute.clone();
+        bar.child(
+            Icon::new(file_icon(&path, FileKind::Tracked))
+                .small()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .id("file-path")
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_sm()
+                .px_1()
+                .child(crate::selectable::SelectableLabel::new(
+                    "file-path-text",
+                    self.browser.path_selection.clone(),
+                    path.clone(),
+                    highlights,
+                )),
+        )
+        // Always there, so switching Markdown between rendered and
+        // source moves nothing.
+        .child({
+            let wraps = text && !rendered;
+            Button::new("file-wrap")
+                .icon(IconName::TextWrap)
+                .xsmall()
+                .ghost()
+                .disabled(!wraps)
+                .selected(wraps && self.browser.wrap)
+                .tooltip(if rendered && text {
+                    "Rendered Markdown wraps; show the source to choose"
+                } else if !wraps {
+                    "Only text has lines to wrap"
+                } else if self.browser.wrap {
+                    "Show long lines unwrapped"
+                } else {
+                    "Wrap long lines"
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.browser.wrap = !this.browser.wrap;
+                    let wrap = this.browser.wrap;
+                    this.browser
+                        .editor
+                        .update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
+                    cx.notify();
+                }))
+        })
+        .when(markdown, |bar| {
+            bar.child(
+                ButtonGroup::new("file-markdown-view")
+                    .xsmall()
+                    .ghost()
+                    .disabled(!text)
+                    .child(
+                        Button::new("file-preview")
+                            .icon(IconName::Eye)
+                            .selected(text && rendered)
+                            .tooltip("Show the Markdown rendered"),
+                    )
+                    .child(
+                        Button::new("file-source")
+                            .icon(IconName::Code)
+                            .selected(text && !rendered)
+                            .tooltip("Show the Markdown source"),
+                    )
+                    .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                        this.browser.markdown_source = selected.first() == Some(&1);
+                        cx.notify();
+                    })),
+            )
+        })
+        .child(
+            Button::new("file-open-editor")
+                .icon(IconName::ExternalLink)
+                .xsmall()
+                .ghost()
+                .tooltip("Open the file in the editor")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let result = launch::open_in_editor(&editor_path);
+                    this.report(result, "Opened in editor", cx);
+                })),
+        )
+        .child(
+            Button::new("file-close")
+                .icon(IconName::Close)
+                .xsmall()
+                .ghost()
+                .tooltip("Close the file")
+                .on_click(cx.listener(|this, _, _, cx| this.close_file(cx))),
+        )
+        .into_any_element()
+    }
+
+    /// The shown file's content (or a note in its place): code in the
+    /// editor, Markdown rendered or as source.
+    fn render_file_content(
+        &mut self,
+        tree_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let Some(shown) = &self.browser.shown else {
+            return file_note(
+                "No file open",
+                Some(if tree_open {
+                    "Pick a file in the tree to see it here."
+                } else {
+                    "Show the file tree to pick one."
+                }),
+                &theme,
+            );
+        };
+        let path = shown.path.clone();
+        let absolute = shown.worktree.join(&path);
+        let read = shown.read.value().cloned();
+        let error = shown.read.error().map(str::to_string);
+        let rendered = is_markdown(&path) && !self.browser.markdown_source;
+        let stale = error.as_ref().filter(|_| read.is_some()).map(|error| {
+            self.render_data_notice(
+                "The file may be out of date — showing the last read",
+                Some(error),
+                false,
+                cx,
+            )
+        });
+        let body = match read {
+            None => match error {
+                Some(error) => self.render_data_notice("File unavailable", Some(&error), false, cx),
+                None => file_note("Reading the file…", None, &theme),
+            },
+            Some(read) => match &read.content {
+                Content::Folder => file_note(
+                    "A submodule",
+                    Some("Its files belong to its own repository."),
+                    &theme,
+                ),
+                Content::Binary { size } => file_note(
+                    "Binary file",
+                    Some(&format!("{} — open it in another app.", format_size(*size))),
+                    &theme,
+                ),
+                Content::TooLarge { size } => file_note(
+                    "Too large to show here",
+                    Some(&format!(
+                        "{}; files up to {} are shown. Open it in the editor.",
+                        format_size(*size),
+                        format_size(MAX_PREVIEW_BYTES)
+                    )),
+                    &theme,
+                ),
+                Content::Text { text, .. } if text.is_empty() => {
+                    file_note("Empty file", None, &theme)
+                }
+                Content::Text { text, .. } if rendered => {
+                    let base = absolute.parent().map(Path::to_path_buf).unwrap_or_default();
+                    div()
+                        .size_full()
+                        .px_4()
+                        .py_3()
+                        .child(
+                            TextView::markdown(
+                                SharedString::from(format!("file-markdown-{path}")),
+                                text.clone(),
+                            )
+                            .selectable(true)
+                            .scrollable(true)
+                            .image_source(move |uri| markdown_image(&base, uri))
+                            .size_full(),
+                        )
+                        .into_any_element()
+                }
+                Content::Text { text, language } => {
+                    self.fill_editor(&path, read.stamp, text, *language, window, cx);
+                    Editor::new(&self.browser.editor)
+                        .readonly(true)
+                        .bordered(false)
+                        .h_full()
+                        .into_any_element()
+                }
+            },
+        };
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .children(stale)
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    /// Puts the shown file's text into the editor once per read. The same
+    /// file read again (it changed on disk) keeps its scroll.
+    fn fill_editor(
+        &mut self,
+        path: &str,
+        stamp: Stamp,
+        text: &SharedString,
+        language: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worktree) = self.browser.shown.as_ref().map(|s| s.worktree.clone()) else {
+            return;
+        };
+        let key = (worktree, path.to_string(), stamp);
+        if self.browser.in_editor.as_ref() == Some(&key) {
+            return;
+        }
+        let same_file = self
+            .browser
+            .in_editor
+            .as_ref()
+            .is_some_and(|(worktree, path, _)| *worktree == key.0 && *path == key.1);
+        let wrap = self.browser.wrap;
+        self.browser.editor.update(cx, |state, cx| {
+            let offset = state.scroll_offset();
+            state.set_highlighter(language.unwrap_or("text"), cx);
+            state.set_value(text.clone(), window, cx);
+            state.set_soft_wrap(wrap, window, cx);
+            if same_file {
+                state.set_scroll_offset(offset, cx);
+            }
+        });
+        self.browser.in_editor = Some(key);
+    }
+
+    /// `SUPERGIT_DEBUG_FILE=<path>` (screenshot builds): shows that file of
+    /// the worktree once, its folders open.
+    #[cfg(feature = "screenshot")]
+    fn debug_file_once(&mut self, worktree: &Path, cx: &mut Context<Self>) {
+        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let Some(path) = std::env::var("SUPERGIT_DEBUG_FILE")
+            .ok()
+            .filter(|path| !path.is_empty())
+        else {
+            return;
+        };
+        if DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let Some(view) = self.repository_view_mut() else {
+            return;
+        };
+        let view = view.worktrees.entry(worktree.to_path_buf()).or_default();
+        let mut dir = path.as_str();
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            view.browser_dirs.insert(parent.to_string());
+            dir = parent;
+        }
+        view.browser_file = Some(path);
+        self.browser.rows = None;
+        cx.notify();
+    }
+}
+
+/// A folder's row: chevron, folder, name, and a dot when it holds changes.
+/// While searching every folder is open and a click does nothing.
+fn folder_row(
+    ix: usize,
+    name: &str,
+    depth: usize,
+    collapsed: bool,
+    changed: bool,
+    searching: bool,
+    theme: &gpui_kit::component::Theme,
+) -> Stateful<Div> {
+    let muted = theme.muted_foreground;
+    h_flex()
+        .id(("files-row", ix))
+        .w_full()
+        .pl(tree_indent(depth))
+        .pr_3()
+        .py_1()
+        .gap_2()
+        .text_sm()
+        .when(!searching, |row| {
+            row.cursor_pointer().hover(|el| el.bg(theme.list_hover))
+        })
+        .child(
+            div().w(px(14.)).flex_none().child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .small()
+                .text_color(muted),
+            ),
+        )
+        .child(
+            Icon::new(if collapsed {
+                IconName::Folder
+            } else {
+                IconName::FolderOpen
+            })
+            .small()
+            .text_color(muted),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+        .when(changed, |row| {
+            row.child(
+                div()
+                    .id(("files-row-changed", ix))
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(theme.warning)
+                    .tooltip(|window, cx| Tooltip::new("Holds changed files").build(window, cx))
+                    .tooltip_show_delay(crate::TOOLTIP_DELAY),
+            )
+        })
+}
+
+/// A file's row: its icon under the folders' icons, the name, and the
+/// status letter of a changed file. `selected`: the one shown.
+fn file_row(
+    ix: usize,
+    file: &WorktreeFile,
+    name: &str,
+    depth: usize,
+    selected: bool,
+    mark: Option<FileState>,
+    theme: &gpui_kit::component::Theme,
+) -> Stateful<Div> {
+    h_flex()
+        .id(("files-row", ix))
+        .w_full()
+        .pl(tree_indent(depth))
+        .pr_3()
+        .py_1()
+        .gap_2()
+        .text_sm()
+        .cursor_pointer()
+        .when(selected, |row| row.bg(theme.list_active))
+        .hover(|el| {
+            el.bg(if selected {
+                theme.list_active
+            } else {
+                theme.list_hover
+            })
+        })
+        // Where a folder has its chevron.
+        .child(div().w(px(14.)).flex_none())
+        .child(
+            Icon::new(file_icon(&file.path, file.kind))
+                .small()
+                .text_color(theme.muted_foreground),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+        .when_some(mark, |row, state| {
+            row.child(
+                div()
+                    .flex_none()
+                    .w(px(14.))
+                    .font_family(theme.mono_font_family.clone())
+                    .text_color(file_state_color(state, theme))
+                    .child(state.letter()),
+            )
+        })
+}
+
+fn file_icon(path: &str, kind: FileKind) -> IconName {
+    match kind {
+        FileKind::Submodule => IconName::FolderGit2,
+        _ if is_markdown(path) => IconName::FileText,
+        _ => IconName::File,
+    }
+}
+
+/// A note in place of the file's content.
+fn file_note(title: &str, detail: Option<&str>, theme: &gpui_kit::component::Theme) -> AnyElement {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .p_4()
+        .text_sm()
+        .child(
+            div()
+                .text_color(theme.muted_foreground)
+                .child(title.to_string()),
+        )
+        .when_some(detail.map(str::to_string), |el, detail| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(detail),
+            )
+        })
+        .into_any_element()
+}
+
+fn is_markdown(path: &str) -> bool {
+    let extension = path.rsplit_once('.').map(|(_, extension)| extension);
+    extension.is_some_and(|extension| {
+        ["md", "markdown", "mdx"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+/// An image in a Markdown file: a relative link is a file beside it.
+fn markdown_image(base: &Path, uri: &SharedUri) -> ImageSource {
+    let link = uri.to_string();
+    if link.contains("://") || link.starts_with("data:") {
+        return ImageSource::from(uri.clone());
+    }
+    let relative = link.split(['?', '#']).next().unwrap_or_default();
+    ImageSource::from(base.join(relative.trim_start_matches("./")))
+}
+
+/// `1.2 MB`, `640 KB`, `12 bytes`.
+fn format_size(size: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    if size >= MB {
+        format!("{:.1} MB", size as f64 / MB as f64)
+    } else if size >= KB {
+        format!("{} KB", size.div_ceil(KB))
+    } else {
+        format!("{size} bytes")
+    }
+}
+
+/// Reads the file at `file` (`path` from the worktree's top names its
+/// language), unless its stamp is still `known`: `Ok(None)`.
+fn read_file(file: &Path, path: &str, known: Option<Stamp>) -> Result<Option<Read>, String> {
+    let describe = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => "The file is no longer in the worktree".to_string(),
+        _ => error.to_string(),
+    };
+    let meta = std::fs::metadata(file).map_err(describe)?;
+    let stamp = Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    if known == Some(stamp) {
+        return Ok(None);
+    }
+    let content = if meta.is_dir() {
+        Content::Folder
+    } else if meta.len() > MAX_PREVIEW_BYTES {
+        Content::TooLarge { size: meta.len() }
+    } else {
+        let bytes = std::fs::read(file).map_err(describe)?;
+        if bytes[..bytes.len().min(BINARY_PROBE)].contains(&0) {
+            Content::Binary {
+                size: bytes.len() as u64,
+            }
+        } else {
+            let text = String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+            let language = crate::syntax::language_name(path, text.lines().next());
+            Content::Text {
+                text: text.into(),
+                language,
+            }
+        }
+    };
+    Ok(Some(Read { stamp, content }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use gpui_kit::{ImageSource, Resource, SharedUri};
+
+    use super::{Content, format_size, markdown_image, read_file};
+
+    #[test]
+    fn reads_text_binary_and_unchanged_files() {
+        let dir = std::env::temp_dir().join(format!("supergit_files_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = dir.join("main.rs");
+        std::fs::write(&text, "fn main() {}\n").unwrap();
+        let read = read_file(&text, "src/main.rs", None).unwrap().unwrap();
+        let Content::Text {
+            text: code,
+            language,
+        } = &read.content
+        else {
+            panic!("not text");
+        };
+        assert_eq!(code.as_ref(), "fn main() {}\n");
+        assert_eq!(*language, Some("Rust"));
+        // Unchanged since: nothing to read again.
+        assert!(
+            read_file(&text, "src/main.rs", Some(read.stamp))
+                .unwrap()
+                .is_none()
+        );
+
+        let binary = dir.join("logo.png");
+        std::fs::write(&binary, [0x89, b'P', b'N', b'G', 0, 1, 2]).unwrap();
+        let read = read_file(&binary, "logo.png", None).unwrap().unwrap();
+        assert!(matches!(read.content, Content::Binary { size: 7 }));
+
+        let gone = read_file(&dir.join("gone"), "gone", None);
+        assert_eq!(
+            gone.err().as_deref(),
+            Some("The file is no longer in the worktree")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_images_resolve_beside_the_file() {
+        let base = Path::new("/repo/docs");
+        let local = markdown_image(base, &SharedUri::from("./img/shot.png?raw=1"));
+        assert!(matches!(
+            local,
+            ImageSource::Resource(Resource::Path(path)) if *path == *Path::new("/repo/docs/img/shot.png")
+        ));
+        let remote = markdown_image(base, &SharedUri::from("https://example.com/a.png"));
+        assert!(matches!(remote, ImageSource::Resource(Resource::Uri(_))));
+    }
+
+    #[test]
+    fn sizes_read_as_people_write_them() {
+        assert_eq!(format_size(12), "12 bytes");
+        assert_eq!(format_size(1500), "2 KB");
+        assert_eq!(format_size(3 * 1024 * 1024 + 300_000), "3.3 MB");
+    }
+}

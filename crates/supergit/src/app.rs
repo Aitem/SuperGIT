@@ -8,6 +8,8 @@ mod commit_pane;
 mod drill;
 pub(crate) use drill::BACK_KEYS;
 mod edit;
+mod files;
+pub(crate) use files::ToggleFiles;
 mod issue_worktree;
 mod issues;
 mod projects;
@@ -114,6 +116,7 @@ impl ReviewTab {
             "changes" => Self::Changes,
             "prs" | "pr" => Self::PullRequests,
             "issues" | "issue" => Self::Issues,
+            "files" => Self::Files,
             _ => Self::History,
         }
     }
@@ -129,6 +132,8 @@ enum LayoutPanel {
     /// The commit tree's height above a commit's details.
     History,
     CommitFiles,
+    /// The file tree's width beside the file it shows.
+    Files,
 }
 
 /// The project a sidebar row belongs to: the active one (live data, every
@@ -257,6 +262,8 @@ pub struct SuperGitApp {
     pulls: pulls::Pulls,
     /// The Issues tab: the list, search, scope, an issue in depth.
     issues: issues::Issues,
+    /// The Files panel: the worktree's file tree and the file shown.
+    browser: files::Browser,
 
     selected: Option<PathBuf>,
     /// What the review panel shows (or shows again when it opens); saved
@@ -442,6 +449,7 @@ impl SuperGitApp {
         let release_subscription = cx.on_release(|this, cx| this.persist_workspace(cx));
         let focus_handle = cx.focus_handle();
         let (radio, radio_subscriptions) = radio::RadioView::new(&settings, &focus_handle, cx);
+        let browser = files::Browser::new(window, &focus_handle, cx);
         // A selection in the header focuses the app, so `cmd-c` reaches the
         // window's copy (not, say, the chat's composer).
         let header_selection = gpui_kit::base::TextSelectionHandle::new("", cx);
@@ -512,6 +520,7 @@ impl SuperGitApp {
             prs_loaded: false,
             pulls,
             issues,
+            browser,
             selected: None,
             tab,
             details: Details::default(),
@@ -1028,6 +1037,7 @@ impl SuperGitApp {
             LayoutPanel::Changes => view.changes_width = width,
             LayoutPanel::History => view.history_height = width,
             LayoutPanel::CommitFiles => view.commit_files_width = width,
+            LayoutPanel::Files => view.files_width = width,
         }
         view.sanitize();
         self.queue_persist(cx);
@@ -1540,6 +1550,7 @@ impl SuperGitApp {
         }
         self.reload_details(cx);
         self.reload_history(cx);
+        self.ensure_files(cx);
         if let Some(target) = self.pending_notification.take() {
             let this = cx.entity();
             if let Some(window) = cx.windows().first().copied() {
@@ -2310,6 +2321,7 @@ impl SuperGitApp {
         self.prs_loaded = false;
         self.pulls.reset(cx);
         self.issues.reset();
+        self.browser.reset(cx);
         self.staged_commit = None;
         self.selected = None;
         self.reset_details(cx);
@@ -2942,6 +2954,7 @@ impl SuperGitApp {
         self.history_generation += 1;
         self.history_task = None;
         self.issues.invalidate();
+        self.browser.invalidate();
         self.start_polling(cx);
     }
 
@@ -3340,6 +3353,7 @@ impl SuperGitApp {
                 self.ensure_issues(window, cx);
                 self.render_issues(info, cx)
             }
+            ReviewTab::Files => self.render_files(info, width, window, cx),
         }
     }
 
@@ -3388,6 +3402,7 @@ impl SuperGitApp {
             }
         }
         self.reload_history(cx);
+        self.ensure_files(cx);
         self.queue_persist(cx);
         cx.notify();
     }
@@ -3618,7 +3633,7 @@ impl SuperGitApp {
                 let (state, patch, comparison) = self.pr_diff_context()?;
                 (state, patch, comparison, None)
             }
-            ReviewTab::Issues => {
+            ReviewTab::Issues | ReviewTab::Files => {
                 anyhow::bail!("Open Changes, History or a pull request's files first")
             }
         };
@@ -5199,6 +5214,12 @@ impl SuperGitApp {
                     None => "Issues".to_string(),
                 },
             ),
+            (
+                ReviewTab::Files,
+                "rail-files",
+                IconName::Files,
+                format!("Files ({MOD}-shift-e)"),
+            ),
         ];
         let squares = items.map(|(tab, id, icon, label)| {
             let shown = open && self.tab == tab;
@@ -5518,6 +5539,7 @@ impl Render for SuperGitApp {
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_history))
+            .on_action(cx.listener(Self::toggle_files_panel))
             .on_action(cx.listener(Self::toggle_radio_playlist))
             .on_action(cx.listener(Self::radio_play_pause))
             .on_action(cx.listener(Self::radio_next))
@@ -5636,8 +5658,8 @@ fn elastic(content: impl IntoElement) -> Div {
         .child(content)
 }
 
-/// `SUPERGIT_TAB=history|changes|prs|issues` opens the review panel on that tab at
-/// startup.
+/// `SUPERGIT_TAB=history|changes|prs|issues|radio|files` opens the review
+/// panel on that tab at startup.
 fn initial_tab() -> Option<ReviewTab> {
     std::env::var("SUPERGIT_TAB")
         .ok()

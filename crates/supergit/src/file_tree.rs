@@ -1,8 +1,9 @@
-//! The Changes tab's file list: filtering by path and the folder-tree view.
-//! Folders come before files, and a chain of folders that only hold one
-//! folder each is compacted into a single row (`crates/app/src`), the way
-//! code editors show them. A changed path that also holds changed files —
-//! a submodule with its own changes — is one folder row carrying the entry.
+//! File lists as folder trees — the Changes tab's list and the Files
+//! panel's browser — and filtering them by path. Folders come before
+//! files, and a chain of folders that only hold one folder each is
+//! compacted into a single row (`crates/app/src`), the way code editors
+//! show them. A changed path that also holds changed files — a submodule
+//! with its own changes — is one folder row carrying the entry.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -75,29 +76,49 @@ pub fn rows<'a>(
     files: impl IntoIterator<Item = (usize, &'a str)>,
     collapsed: &HashSet<String>,
 ) -> Vec<TreeRow> {
-    let mut root = Node::default();
-    for (ix, path) in files {
-        let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-        let Some(name) = parts.pop() else {
-            continue;
-        };
-        let mut node = &mut root;
-        for part in parts {
-            node = node.dirs.entry(part.to_string()).or_default();
+    Tree::new(files).rows(&|path| !collapsed.contains(path))
+}
+
+/// A folder tree built once, for rows that change more often than the
+/// files do (folders opening and closing).
+#[derive(Default)]
+pub struct Tree {
+    root: Node,
+}
+
+impl Tree {
+    /// The tree of `files` (index, repository-relative path).
+    pub fn new<'a>(files: impl IntoIterator<Item = (usize, &'a str)>) -> Self {
+        let mut root = Node::default();
+        for (ix, path) in files {
+            let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+            let Some(name) = parts.pop() else {
+                continue;
+            };
+            let mut node = &mut root;
+            for part in parts {
+                node = node.dirs.entry(part.to_string()).or_default();
+            }
+            node.files.push((name.to_string(), ix));
         }
-        node.files.push((name.to_string(), ix));
+        root.fold_entries();
+        Self { root }
     }
-    root.fold_entries();
-    let mut out = Vec::new();
-    push_rows(&root, "", 0, collapsed, &mut out);
-    out
+
+    /// The rows on screen: the contents of folders `open` says yes to
+    /// (asked by a folder row's path), only the row of the others.
+    pub fn rows(&self, open: &dyn Fn(&str) -> bool) -> Vec<TreeRow> {
+        let mut out = Vec::new();
+        push_rows(&self.root, "", 0, open, &mut out);
+        out
+    }
 }
 
 fn push_rows(
     node: &Node,
     prefix: &str,
     depth: usize,
-    collapsed: &HashSet<String>,
+    open: &dyn Fn(&str) -> bool,
     out: &mut Vec<TreeRow>,
 ) {
     let mut dirs: Vec<(&String, &Node)> = node.dirs.iter().collect();
@@ -117,7 +138,7 @@ fn push_rows(
         } else {
             format!("{prefix}/{name}")
         };
-        let is_collapsed = collapsed.contains(&path);
+        let is_collapsed = !open(&path);
         out.push(TreeRow::Dir {
             path: path.clone(),
             name,
@@ -127,7 +148,7 @@ fn push_rows(
             entry: dir.entry,
         });
         if !is_collapsed {
-            push_rows(dir, &path, depth + 1, collapsed, out);
+            push_rows(dir, &path, depth + 1, open, out);
         }
     }
     let mut files = node.files.clone();
@@ -213,6 +234,28 @@ mod tests {
                 dir("crates/app", "app", 1, true, 3),
                 dir("crates/core", "core", 1, false, 1),
                 file(4, "lib.rs", 2),
+                file(1, "README.md", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tree_shows_only_the_folders_it_is_told_are_open() {
+        let tree = Tree::new(indexed());
+        // The file browser's start: every folder closed.
+        assert_eq!(
+            tree.rows(&|_| false),
+            vec![dir("crates", "crates", 0, true, 4), file(1, "README.md", 0),]
+        );
+        let open = HashSet::from(["crates".to_string(), "crates/app".to_string()]);
+        assert_eq!(
+            tree.rows(&|path| open.contains(path)),
+            vec![
+                dir("crates", "crates", 0, false, 4),
+                dir("crates/app", "app", 1, false, 3),
+                dir("crates/app/src", "src", 2, true, 2),
+                file(3, "Cargo.toml", 2),
+                dir("crates/core", "core", 1, true, 1),
                 file(1, "README.md", 0),
             ]
         );

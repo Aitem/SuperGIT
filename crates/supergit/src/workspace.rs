@@ -58,6 +58,12 @@ pub struct WorktreeView {
     pub linked_issues: Vec<u64>,
     /// Issues unlinked by hand even though its branch names them.
     pub unlinked_issues: Vec<u64>,
+    /// The Files panel: the file shown under its tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_file: Option<String>,
+    /// The Files panel: the folders open in its tree (their paths).
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub browser_dirs: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -118,6 +124,11 @@ pub struct RepositoryView {
     pub changes_width: f32,
     /// The commit tree's height above a commit's details (History).
     pub history_height: f32,
+    /// The file tree's width beside the file it shows (Files).
+    pub files_width: f32,
+    /// The file tree shows beside the file (Files); hidden, the file takes
+    /// the width.
+    pub files_tree_open: bool,
     /// File list beside a commit's diff in the History tab.
     pub commit_files_width: f32,
     pub chat_open: bool,
@@ -163,6 +174,8 @@ pub enum ReviewTab {
     Changes,
     PullRequests,
     Issues,
+    /// The worktree's files as a tree, and the file picked in it.
+    Files,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -187,6 +200,8 @@ impl Default for RepositoryView {
             review_width: 600.,
             changes_width: 300.,
             history_height: 280.,
+            files_width: 240.,
+            files_tree_open: true,
             commit_files_width: 240.,
             chat_open: true,
             terminal_height: 280.,
@@ -206,6 +221,7 @@ impl RepositoryView {
         self.review_width = finite(self.review_width, 600.).clamp(360., 1600.);
         self.changes_width = finite(self.changes_width, 300.).clamp(140., 600.);
         self.history_height = finite(self.history_height, 280.).clamp(120., 2000.);
+        self.files_width = finite(self.files_width, 240.).clamp(140., 600.);
         self.commit_files_width = finite(self.commit_files_width, 240.).clamp(140., 600.);
         self.terminal_height = finite(self.terminal_height, 280.).clamp(100., 2000.);
     }
