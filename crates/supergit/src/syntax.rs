@@ -105,6 +105,27 @@ pub fn parse_patch(patch: &str) -> Result<Vec<DiffFile>, DiffParseError> {
         .collect())
 }
 
+/// The language of the file at `path` (whose first line is `first_line`)
+/// as a token gpui-kit's highlighter finds the same syntax by, for code
+/// shown in its editor: syntect's name for it (`Rust`, `Clojure`), or one
+/// of its extensions where another syntax claims the name as its own
+/// extension (`TeX`: `tex` is LaTeX's).
+pub fn language_name(path: &str, first_line: Option<&str>) -> Option<&'static str> {
+    find_syntax(path, first_line).and_then(language_token)
+}
+
+fn language_token(syntax: &'static SyntaxReference) -> Option<&'static str> {
+    let syntaxes = &*SYNTAXES;
+    std::iter::once(&syntax.name)
+        .chain(&syntax.file_extensions)
+        .find(|token| {
+            syntaxes
+                .find_syntax_by_token(token)
+                .is_some_and(|found| found.name == syntax.name)
+        })
+        .map(String::as_str)
+}
+
 /// By extension, then whole file name (`Makefile`, `Dockerfile`), then the
 /// first line (a shebang).
 fn find_syntax(path: &str, first_line: Option<&str>) -> Option<&'static SyntaxReference> {
@@ -316,6 +337,33 @@ mod tests {
         }
         assert!(checked > 10_000, "only {checked} patterns found");
         assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// The Files panel hands the editor a language's name; gpui-kit's
+    /// highlighter must find that same syntax by it.
+    #[test]
+    fn a_language_name_finds_its_syntax_again() {
+        let lost: Vec<&str> = SYNTAXES
+            .syntaxes()
+            .iter()
+            .filter(|syntax| language_token(syntax).is_none())
+            .map(|syntax| syntax.name.as_str())
+            .collect();
+        assert!(lost.is_empty(), "{lost:#?}");
+        let tex = SYNTAXES.find_syntax_by_name("TeX").unwrap();
+        assert_eq!(
+            SYNTAXES
+                .find_syntax_by_token(language_token(tex).unwrap())
+                .map(|found| found.name.as_str()),
+            Some("TeX")
+        );
+        assert_eq!(language_name("src/main.rs", None), Some("Rust"));
+        assert_eq!(language_name("src/core.clj", None), Some("Clojure"));
+        assert_eq!(
+            language_name("bin/tool", Some("#!/usr/bin/env python3")),
+            Some("Python")
+        );
+        assert_eq!(language_name("notes.unknown-ext", Some("plain")), None);
     }
 
     #[test]

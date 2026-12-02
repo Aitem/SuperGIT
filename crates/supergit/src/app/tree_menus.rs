@@ -43,7 +43,7 @@ pub(super) struct ConversationTarget {
 type Run = dyn Fn(&mut SuperGitApp, &mut Window, &mut Context<SuperGitApp>);
 
 /// An item that runs on the app.
-fn item(
+pub(super) fn item(
     owner: &WeakEntity<SuperGitApp>,
     label: impl Into<SharedString>,
     run: impl Fn(&mut SuperGitApp, &mut Window, &mut Context<SuperGitApp>) + 'static,
@@ -71,7 +71,7 @@ fn danger_item(
 }
 
 /// "Copy …": the text to the clipboard, and a word that it is there.
-fn copy_item(
+pub(super) fn copy_item(
     owner: &WeakEntity<SuperGitApp>,
     label: &'static str,
     text: Option<String>,

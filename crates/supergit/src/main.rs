@@ -113,7 +113,15 @@ fn bind_terminal_keys(cx: &mut App) {
         ]);
         cx.bind_keys(
             [
-                "ctrl-c", "ctrl-v", "ctrl-r", "ctrl-o", "ctrl-l", "ctrl-b", "ctrl-n", "ctrl-p",
+                "ctrl-c",
+                "ctrl-v",
+                "ctrl-r",
+                "ctrl-o",
+                "ctrl-l",
+                "ctrl-b",
+                "ctrl-n",
+                "ctrl-p",
+                "ctrl-shift-e",
                 // Back (`app::BACK_KEYS`): a word left in shells.
                 "alt-left",
             ]
@@ -223,6 +231,7 @@ fn main() -> Result<()> {
             KeyBinding::new(shortcut!("b"), app::ToggleSidebar, None),
             KeyBinding::new(shortcut!("j"), app::ToggleTerminal, None),
             KeyBinding::new(shortcut!("shift-h"), app::ToggleHistory, None),
+            KeyBinding::new(shortcut!("shift-e"), app::ToggleFiles, None),
             KeyBinding::new(shortcut!("n"), app::NewClaudeChat, None),
             KeyBinding::new(shortcut!("p"), app::OpenSwitcher, None),
             KeyBinding::new(shortcut!(","), app::OpenSettings, None),
@@ -439,6 +448,7 @@ pub(crate) fn set_app_menus(cx: &mut App) {
                 MenuItem::action("Toggle Agent Panel", app::ToggleClaude),
                 MenuItem::action("Toggle Terminal", app::ToggleTerminal),
                 MenuItem::action("Toggle History", app::ToggleHistory),
+                MenuItem::action("Toggle Files", app::ToggleFiles),
                 MenuItem::action("Back to List", app::ReviewBack),
                 MenuItem::action("New Agent Conversation", app::NewClaudeChat),
                 MenuItem::separator(),
