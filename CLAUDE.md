@@ -415,7 +415,10 @@ SUPERGIT_TAB=changes SUPERGIT_SCREENSHOT=/tmp/ui.png SUPERGIT_SCREENSHOT_DELAY=6
 
 Then read the PNG. Use this to verify every UI change. Screenshot runs open a
 real (unfocused) window — keep them few, the user may be working.
-`SUPERGIT_TAB=history|changes|prs|issues|radio` opens the review panel on that tab;
+`SUPERGIT_TAB=history|changes|prs|issues|radio|files` opens the review panel on that tab;
+`SUPERGIT_DEBUG_FILE=<path>` (screenshot builds, with `SUPERGIT_TAB=files`)
+shows that file of the worktree, its folders open, and
+`SUPERGIT_DEBUG_FILES_SEARCH=<query>` starts the tree's search with it;
 `SUPERGIT_CHANGES_TREE=1` (screenshot builds) shows the Changes list as a tree;
 `SUPERGIT_DEBUG_REBASE=<branch>` (screenshot builds) opens the Rebase dialog;
 `SUPERGIT_DEBUG_CLEANUP=<branch>` (screenshot builds) opens the Delete preview
@@ -523,8 +526,8 @@ never commit, push or create worktrees there without asking.
   panel and the status bar, full width. While the conversation is hidden
   (`cmd-l`) the Git bar spans the review panel.
 - **Review panel and right rail**: the rail (`render_review_rail`) holds
-  History, Changes, Pull requests and Issues squares (`ReviewTab`), then
-  the radio's (see Radio); a click shows
+  History, Changes, Pull requests, Issues and Files squares (`ReviewTab`),
+  then the radio's (see Radio); a click shows
   that panel right of the conversation, a click on the shown one hides
   it. `RepositoryView::review_open` / `review_tab` / `review_width`
   (the panel keeps its width when the window resizes; the conversation
@@ -535,6 +538,19 @@ never commit, push or create worktrees there without asking.
   `history_height`), picked again or closed (×) it goes, and opening
   History starts on the tree alone. History loads only while it is on
   screen.
+- **Files** (`app/files.rs`, `cmd-shift-e`): the worktree's files as a
+  tree (`sg_git::list_files`: tracked + untracked not ignored; folders
+  closed until opened, a `uniform_list`), searchable by path; changed
+  files carry their status letter, folders holding changes a dot. A file
+  picked in it opens right of it, laid out like a diff beside its file
+  list: the bar across both, its first button hides the tree
+  (`files_tree_open`, `files_width`); code read-only in gpui-kit's `Editor` (syntect
+  colors via `syntax::language_name`, line numbers, `cmd-f`), Markdown
+  rendered (relative images beside the file) or as source. Listing and
+  file are read again each poll while the panel shows (the code keeps its
+  scroll); open folders and the shown file are saved per worktree
+  (`WorktreeView::browser_dirs`, `browser_file`). Over 2 MB, binary
+  (a NUL in the first 8000 bytes) and submodules show a note instead.
 - **Pull requests and Issues** (`app/pulls.rs`, `app/issues.rs`): a list
   (search bar, then "This worktree · n" / "All · n") whose row opens the
   item in the list's place, the panel's full width (`app/drill.rs`): a

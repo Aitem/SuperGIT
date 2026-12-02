@@ -103,7 +103,13 @@ gpui_kit::assets::icon_assets!(
         SkipBack,
         SkipForward,
         Volume2,
-        VolumeX
+        VolumeX,
+        // The Files panel: its square, closing folders, wrapping lines,
+        // Markdown's source.
+        Files,
+        ChevronsDownUp,
+        TextWrap,
+        Code
     ]
 );
 
@@ -202,6 +208,15 @@ mod tests {
             IconName::Volume2,
             IconName::VolumeX,
             IconName::Settings,
+            // The Files panel.
+            IconName::Files,
+            IconName::ChevronsDownUp,
+            IconName::TextWrap,
+            IconName::Code,
+            IconName::File,
+            IconName::FileText,
+            IconName::Eye,
+            IconName::ExternalLink,
         ] {
             let path = icon.path();
             assert!(
