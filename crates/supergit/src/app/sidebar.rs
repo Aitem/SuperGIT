@@ -141,6 +141,9 @@ impl SuperGitApp {
     pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
         let projects = &mut self.persisted.projects;
         projects.collapsed = !projects.collapsed;
+        if projects.collapsed {
+            self.radio.close_playlist();
+        }
         self.queue_persist(cx);
         cx.notify();
     }
@@ -329,6 +332,8 @@ impl SuperGitApp {
                     .overflow_y_scroll()
                     .children(tree),
             )
+            // The radio at its foot, whatever project is open.
+            .child(self.render_radio_widget(cx))
             .into_any_element()
     }
 
@@ -1167,7 +1172,8 @@ impl SuperGitApp {
     /// line under each, the selection a background, names beside them at
     /// once. Expand first, then each project's initials and, under the
     /// active one, its worktrees' (initials take the color of an agent
-    /// signal, gray otherwise), then Add a project. The app menu last.
+    /// signal, gray otherwise), then Add a project. At its foot the radio's
+    /// Play/Pause, then the app menu.
     pub(super) fn render_sidebar_rail(
         &self,
         window: &Window,
@@ -1283,6 +1289,7 @@ impl SuperGitApp {
                     .overflow_y_scroll()
                     .children(cells),
             )
+            .child(self.render_radio_rail_square(&theme, cx))
             .child(menu)
             .into_any_element()
     }

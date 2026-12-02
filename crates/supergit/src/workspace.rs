@@ -163,8 +163,6 @@ pub enum ReviewTab {
     Changes,
     PullRequests,
     Issues,
-    /// The radio's player (not the worktree's: one for the app).
-    Radio,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
