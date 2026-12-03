@@ -28,6 +28,10 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>SuperGIT opens Claude Code sessions in your terminal app.</string>
+	<!-- macOS 26+ offers codes from Messages and Mail in every text field unless the
+	     app opts out; SuperGIT has no one-time-code fields. -->
+	<key>NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac</key>
+	<true/>
 	<!-- Lets you drop a repository folder on the Dock icon or run `open -a SuperGIT <dir>`. -->
 	<key>CFBundleDocumentTypes</key>
 	<array>
