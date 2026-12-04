@@ -120,6 +120,17 @@ impl ReviewTab {
             _ => Self::History,
         }
     }
+
+    /// The panel's name, as its header and the rail's labels say it.
+    fn title(self) -> &'static str {
+        match self {
+            Self::History => "History",
+            Self::Changes => "Changes",
+            Self::PullRequests => "Pull requests",
+            Self::Issues => "Issues",
+            Self::Files => "Files",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -630,8 +641,8 @@ impl SuperGitApp {
         (review_max, review)
     }
 
-    /// The room under the worktree's header left of its rail: the
-    /// conversation and the review panel share it.
+    /// The room left of the worktree's rail: the conversation's column
+    /// and the review panel's share it.
     fn body_width(&self, window: &Window, cx: &App) -> f32 {
         // A worktree's rail stays at the right edge, panel open or not (a
         // folder project has none).
@@ -3190,58 +3201,45 @@ impl SuperGitApp {
                 .into_any_element();
         };
 
-        // The body first: it sets up the worktree's conversations, whose
-        // title the header shows live.
-        let body = self.render_worktree_body(&info, window, cx);
-        let header = self
-            .render_header(&info, window_buttons, &theme, cx)
-            .into_any_element();
-        let header = self.window_drag_area(header, cx);
+        let body = self.render_worktree_body(&info, window_buttons, window, cx);
         // A folder project has nothing to review: no rail.
         let rail = self
             .repo
             .is_some()
             .then(|| self.render_review_rail(&info, cx));
-        // The header spans the window to its right edge; the rail sits under
-        // it, beside the conversation and the panel it opens. Elastic: wide
+        // The rail at the right edge from the column's top, as the collapsed
+        // sidebar's at the left: the headers end at it. Elastic: wide
         // content (a long commit message, a diff line) must not push the
         // rail off-screen.
-        v_flex()
+        h_flex()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(header)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(div().flex_1().min_w_0().h_full().child(body))
-                    .children(rail),
-            )
+            .child(div().flex_1().min_w_0().h_full().child(body))
+            .children(rail)
             .into_any_element()
     }
 
-    /// Under the worktree's header: its conversation under the Git bar and,
-    /// right of it, the review panel the rail opened. While the conversation
-    /// is hidden (`cmd-l`) the panel fills the room and the Git bar spans
-    /// it, so the branch's actions stay at hand. The panel keeps its width
-    /// when the window resizes; the conversation takes the room left.
+    /// Left of the rail: the conversation's column and, right of it, the
+    /// review panel's, each a header (what it shows) over a bar (its tools)
+    /// over its content. While the conversation is hidden (`cmd-l`) the
+    /// panel's column fills the room. The panel keeps its width when the
+    /// window resizes; the conversation takes the room left.
+    /// `window_buttons`: they sit at the start of the first column's header.
     fn render_worktree_body(
         &mut self,
         info: &WorktreeInfo,
+        window_buttons: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (review_max, review_width) = self.pane_widths(window, cx);
         let total = self.body_width(window, cx);
-        // A folder project: no Git, so no bar.
-        let git = self.repo.is_some();
         match (self.chat_shown(), self.review_shown()) {
             (true, true) => {
-                let git_bar = git.then(|| self.render_git_bar(info, total - review_width, cx));
-                let chat = self.render_conversation(git_bar, window, cx);
-                let review = self.render_review_panel(info, review_width, window, cx);
+                let chat =
+                    self.render_chat_column(info, window_buttons, total - review_width, window, cx);
+                let review = self.render_review_column(info, review_width, false, window, cx);
                 h_resizable("review-layout")
                     .with_state(&self.review_layout)
                     .on_resize(cx.listener(|this, state, _, cx| {
@@ -3262,21 +3260,100 @@ impl SuperGitApp {
                     .into_any_element()
             }
             (false, true) => {
-                let git_bar = git.then(|| self.render_git_bar(info, total, cx));
-                let review = self.render_review_panel(info, review_width, window, cx);
-                v_flex()
-                    .size_full()
-                    .min_w_0()
-                    .children(git_bar)
-                    .child(div().flex_1().min_h_0().child(elastic(review)))
+                elastic(self.render_review_column(info, review_width, window_buttons, window, cx))
                     .into_any_element()
             }
-            _ if !git => elastic(self.render_conversation(None, window, cx)).into_any_element(),
-            _ => {
-                let git_bar = self.render_git_bar(info, total, cx);
-                elastic(self.render_conversation(Some(git_bar), window, cx)).into_any_element()
-            }
+            _ => elastic(self.render_chat_column(info, window_buttons, total, window, cx))
+                .into_any_element(),
         }
+    }
+
+    /// The conversation's column: the worktree's header, the Git bar (none
+    /// in a folder project), the conversation. `width`: the column's.
+    fn render_chat_column(
+        &mut self,
+        info: &WorktreeInfo,
+        window_buttons: bool,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let git_bar = self
+            .repo
+            .is_some()
+            .then(|| self.render_git_bar(info, width, cx));
+        // The conversation first: it sets up the worktree's conversations,
+        // whose title the header shows live.
+        let chat = self.render_conversation(git_bar, window, cx);
+        let theme = cx.theme().clone();
+        let header = self
+            .render_header(info, window_buttons, &theme, cx)
+            .into_any_element();
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .child(self.window_drag_area(header, cx))
+            .child(div().flex_1().min_h_0().child(chat))
+            .into_any_element()
+    }
+
+    /// The review panel's column: its header (what it shows, the way back
+    /// from an opened item), then the panel, whose first bar holds its
+    /// tools. `width`: the column's.
+    fn render_review_column(
+        &mut self,
+        info: &WorktreeInfo,
+        width: f32,
+        window_buttons: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = self.render_review_panel(info, width, window, cx);
+        let header = self.render_review_header(info, window_buttons, cx);
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .child(self.window_drag_area(header, cx))
+            .child(div().flex_1().min_h_0().child(elastic(panel)))
+            .into_any_element()
+    }
+
+    /// The review panel's header, beside the worktree's and as tall: the
+    /// panel's name, or for an opened pull request or issue Back, the list's
+    /// name and the item, and the steps to its neighbours in the list.
+    /// `window_buttons`: they sit at its start (macOS, the sidebar collapsed
+    /// and the conversation hidden), so it begins past them.
+    fn render_review_header(
+        &self,
+        info: &WorktreeInfo,
+        window_buttons: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let drill = match self.tab {
+            ReviewTab::PullRequests => self
+                .opened_pr(info.path())
+                .map(|number| self.pr_drill(info, number, window_buttons, cx)),
+            ReviewTab::Issues => self
+                .opened_issue(info.path())
+                .map(|number| self.issue_drill(info, number, window_buttons, cx)),
+            ReviewTab::History | ReviewTab::Changes | ReviewTab::Files => None,
+        };
+        if let Some(header) = drill {
+            return header;
+        }
+        let theme = cx.theme();
+        header_row(theme)
+            .px_4()
+            .when(window_buttons, |row| row.pl(px(WINDOW_BUTTONS_INSET)))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.tab.title()),
+            )
+            .into_any_element()
     }
 
     /// The review panel: what the rail's selected button shows. History is
@@ -3351,7 +3428,7 @@ impl SuperGitApp {
             }
             ReviewTab::Issues => {
                 self.ensure_issues(window, cx);
-                self.render_issues(info, cx)
+                self.render_issues(info, width, cx)
             }
             ReviewTab::Files => self.render_files(info, width, window, cx),
         }
@@ -3455,15 +3532,10 @@ impl SuperGitApp {
             }
         };
 
-        // As tall as the side panels' headers: their lines meet.
-        h_flex()
-            .h(px(RAIL_WIDTH))
-            .flex_none()
+        header_row(theme)
             .px_4()
             .when(window_buttons, |row| row.pl(px(WINDOW_BUTTONS_INSET)))
             .gap_4()
-            .border_b_1()
-            .border_color(theme.border)
             .child(
                 h_flex()
                     .flex_1()
@@ -5157,13 +5229,14 @@ impl SuperGitApp {
         }
     }
 
-    /// The rail at the right edge, under the worktree's header: one square
-    /// per review panel (History, Changes, Pull requests, Issues). A click
+    /// The rail at the right edge, from the column's top (the window's on
+    /// macOS), drawn as the collapsed sidebar's at the left: one square per
+    /// review panel (History, Changes, Pull requests, Issues, Files), a line
+    /// under each; the first one's meets the headers' beside it. A click
     /// shows that panel right of the conversation, or hides it when it is
-    /// the one shown. The shown one sits on a background; hovered, a square shows
-    /// its name at once to its left. Every square is as wide as the rail,
-    /// easy to hit. No lines under them: they would sit just below the bars
-    /// beside (shorter than a square) and not meet their lines.
+    /// the one shown. The shown one sits on a background; hovered, a square
+    /// shows its name at once to its left. Every square is as wide as the
+    /// rail, easy to hit.
     fn render_review_rail(&self, info: &WorktreeInfo, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::component::Size;
         let theme = cx.theme().clone();
@@ -5223,8 +5296,7 @@ impl SuperGitApp {
         ];
         let squares = items.map(|(tab, id, icon, label)| {
             let shown = open && self.tab == tab;
-            let square = rail_square(id, theme.border)
-                .border_b_0()
+            let square = rail_square(id, theme.sidebar_border)
                 .when(shown, |el| el.bg(theme.sidebar_accent))
                 .hover(|el| {
                     el.bg(if shown {
@@ -5258,8 +5330,9 @@ impl SuperGitApp {
             .w(px(RAIL_WIDTH))
             .flex_none()
             .h_full()
+            .bg(theme.sidebar)
             .border_l_1()
-            .border_color(theme.border)
+            .border_color(theme.sidebar_border)
             .children(squares)
             .into_any_element()
     }
@@ -5704,6 +5777,18 @@ const REVIEW_MIN: f32 = 360.;
 /// under it. Side by side, their lines meet.
 const TOOLBAR_HEIGHT: f32 = 41.;
 
+/// A column's header (the worktree's, the review panel's): as tall as the
+/// rails are wide, so the lines under the headers side by side and under
+/// the rails' first squares meet.
+fn header_row(theme: &gpui_kit::component::Theme) -> Div {
+    h_flex()
+        .h(px(RAIL_WIDTH))
+        .flex_none()
+        .items_center()
+        .border_b_1()
+        .border_color(theme.border)
+}
+
 /// A bar above one of the review's columns, as tall as the others.
 fn toolbar(theme: &gpui_kit::component::Theme) -> Div {
     h_flex()
@@ -5731,7 +5816,7 @@ fn rail_square(id: impl Into<ElementId>, border: Hsla) -> Stateful<Div> {
 
 /// A button shaped like a rail's square, for headers and the rail's own
 /// controls; callers add the lines and what it does.
-fn square_button(id: &'static str, icon: IconName) -> Button {
+fn square_button(id: impl Into<ElementId>, icon: IconName) -> Button {
     Button::new(id)
         .icon(icon)
         .ghost()

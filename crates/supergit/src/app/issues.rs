@@ -31,6 +31,15 @@ const CLOSED_DETAILS_REFRESH: Duration = Duration::from_secs(300);
 /// Issues read in depth kept loaded (the shown one included).
 const CACHED_DETAILS: usize = 20;
 const SEARCH_DELAY: Duration = Duration::from_millis(400);
+
+/// An opened issue's bar with labels on all its actions (they take about
+/// 650px). Below it the page's, the link's and linking show only their
+/// icons (and tooltips); below `ISSUE_MAIN_LABELS` every action does, so
+/// all fit beside a narrow conversation.
+const ISSUE_ACTION_LABELS: f32 = 680.;
+/// The bar's narrowest with labels on asking the agent, the worktree and
+/// closing (about 420px with the others' icons).
+const ISSUE_MAIN_LABELS: f32 = 440.;
 const SEARCH_LIMIT: usize = 50;
 
 /// Linked issues fetched for a worktree: those numbers, when.
@@ -348,7 +357,7 @@ impl SuperGitApp {
         issues
     }
 
-    fn opened_issue(&self, path: &Path) -> Option<u64> {
+    pub(super) fn opened_issue(&self, path: &Path) -> Option<u64> {
         self.issues.opened.get(path).copied()
     }
 
@@ -924,10 +933,16 @@ impl SuperGitApp {
     // ---- rendering -------------------------------------------------------------
 
     /// The list, or the issue opened in its place.
-    pub(super) fn render_issues(&self, info: &WorktreeInfo, cx: &mut Context<Self>) -> AnyElement {
+    /// `width`: the panel's.
+    pub(super) fn render_issues(
+        &self,
+        info: &WorktreeInfo,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         if let Some(number) = self.opened_issue(info.path()) {
-            return self.render_issue_details(info, number, &theme, cx);
+            return self.render_issue_details(info, number, width, &theme, cx);
         }
         if let Some(error) = self.issues.list.error()
             && self.issues.list.value().is_none()
@@ -989,8 +1004,9 @@ impl SuperGitApp {
                 .collect();
         let own_path = path.clone();
         let all_path = path.clone();
-        // The search, as tall as the other panels' first bars (an opened
-        // issue's bar takes its place); the scope under it.
+        // The search, under the panel's header and as tall as the other
+        // panels' first bars (an opened issue's actions take its place);
+        // the scope under it.
         let search = toolbar(theme).child(
             Input::new(&self.issues.search)
                 .small()
@@ -1125,11 +1141,13 @@ impl SuperGitApp {
             .into_any_element()
     }
 
-    /// The bar over an opened issue: back to the list, its neighbours there.
-    fn render_issue_bar(
+    /// The review panel's header over an opened issue: back to the list,
+    /// its neighbours there.
+    pub(super) fn issue_drill(
         &self,
         info: &WorktreeInfo,
         number: u64,
+        window_buttons: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let numbers: Vec<u64> = self
@@ -1138,29 +1156,32 @@ impl SuperGitApp {
             .map(|issue| issue.number)
             .collect();
         let path = info.wt.path.clone();
-        self.render_drill_bar(
-            super::drill::DrillBar {
+        self.render_drill_header(
+            super::drill::Drill {
                 id: "issue",
                 list: "Issues",
                 item: "issue",
+                number,
                 neighbors: super::drill::Neighbors::of(&numbers, number),
             },
+            window_buttons,
             |this, cx| this.close_issue(cx),
             move |this, number, cx| this.open_issue(path.clone(), number, cx),
             cx,
         )
     }
 
-    /// An opened issue: the bar back to the list, its header, then its
-    /// description, the pull requests that close it and the comments.
+    /// An opened issue (the panel's header leads back to the list): the bar
+    /// of its actions, its card, then its description, the pull requests
+    /// that close it and the comments. `width`: the panel's.
     fn render_issue_details(
         &self,
         info: &WorktreeInfo,
         number: u64,
+        width: f32,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bar = self.render_issue_bar(info, number, cx);
         let loaded = self.issues.details.get(&number);
         let details = loaded.and_then(|l| l.details.value());
         let listed = self.listed_issue(info, number);
@@ -1175,12 +1196,14 @@ impl SuperGitApp {
                     .child(format!("Loading issue #{number}…"))
                     .into_any_element(),
             };
+            // The bar keeps its place while the issue loads.
             return v_flex()
                 .size_full()
-                .child(bar)
+                .child(toolbar(theme))
                 .child(state)
                 .into_any_element();
         };
+        let bar = self.render_issue_actions(info, issue, details, width, cx);
         let error = loaded.and_then(|l| l.details.error()).map(|error| {
             self.render_data_notice(
                 if details.is_some() {
@@ -1229,23 +1252,29 @@ impl SuperGitApp {
                     .absolute()
                     .inset_0()
                     .child(bar)
-                    .child(self.render_issue_header(info, issue, details, theme, cx))
+                    .child(self.render_issue_header(issue, details, theme, cx))
                     .children(error)
                     .child(div().relative().flex_1().min_h_0().child(body)),
             )
             .into_any_element()
     }
 
-    fn render_issue_header(
+    /// The bar over an opened issue: what can be done with it (ask the
+    /// agent about it, its page, its link, a worktree for it, linking it to
+    /// this worktree, closing or reopening it). `width`: the bar's; in less
+    /// than `ISSUE_ACTION_LABELS` the buttons give up their labels, the
+    /// page's, the link's and linking first.
+    fn render_issue_actions(
         &self,
         info: &WorktreeInfo,
         issue: &IssueSummary,
         details: Option<&IssueDetails>,
-        theme: &gpui_kit::component::Theme,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let muted = theme.muted_foreground;
-        let color = issue_color(issue.state, theme);
+        let theme = cx.theme().clone();
+        let labels = width >= ISSUE_ACTION_LABELS;
+        let main_labels = width >= ISSUE_MAIN_LABELS;
         let url = issue.url.clone();
         let copy_url = issue.url.clone();
         let number = issue.number;
@@ -1259,10 +1288,115 @@ impl SuperGitApp {
         let link_tooltip = if linked && from_branch && !by_hand {
             format!("{name}'s branch names it. Unlink to hide it from {name}")
         } else if linked {
-            format!("Linked to {name} by hand")
+            format!("Linked to {name} by hand: unlink to hide it from {name}")
         } else {
             format!("Show it among {name}'s issues")
         };
+        let button = |id: &'static str, icon: IconName, label: &'static str, shown: bool| {
+            Button::new(id)
+                .icon(icon)
+                .when(shown, |button| button.label(label))
+                .small()
+                .ghost()
+        };
+        let action = |id, icon, label| button(id, icon, label, labels);
+        let main_action = |id, icon, label| button(id, icon, label, main_labels);
+        // None while this worktree works on it.
+        let worktree_button = match elsewhere {
+            Some(target) => {
+                let target = target.to_path_buf();
+                Some(
+                    main_action("issue-worktree", IconName::FolderGit2, "Go to worktree")
+                        .tooltip("Select the worktree that works on this issue")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_worktree(target.clone(), cx);
+                        })),
+                )
+            }
+            None if linked => None,
+            None => {
+                let ready = details.cloned();
+                Some(main_action("issue-worktree", IconName::FolderGit2, "Start worktree")
+                    .disabled(ready.is_none())
+                    .tooltip(if ready.is_some() {
+                        "Create a worktree on a branch named after this issue, its text drafted for an agent"
+                    } else {
+                        "Wait for the issue's description to load"
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(details) = &ready {
+                            this.start_issue_worktree(details, window, cx);
+                        }
+                    })))
+            }
+        };
+        toolbar(&theme)
+            .gap_1()
+            .child(
+                main_action("issue-ask-agent", IconName::MessageSquarePlus, "Ask agent")
+                    .disabled(details.is_none())
+                    .tooltip(if details.is_some() {
+                        format!("Attach this issue to the conversation in {name} ({MOD}-shift-a)")
+                    } else {
+                        "Wait for the issue's description to load".to_string()
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.ask_agent_about_issue(false, window, cx)
+                    })),
+            )
+            .child(
+                action(
+                    "issue-open-browser",
+                    IconName::ExternalLink,
+                    "Open on GitHub",
+                )
+                .tooltip("See this issue in your browser")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let r = launch::open_url(&url);
+                    this.report(r, "Opened in browser", cx);
+                })),
+            )
+            .child(
+                action("issue-copy-url", IconName::Copy, "Copy URL")
+                    .tooltip("Put this issue's GitHub link on the clipboard")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        this.flash("Copied issue URL", false, cx);
+                    })),
+            )
+            .children(worktree_button)
+            .child(
+                action(
+                    "issue-link",
+                    if linked {
+                        IconName::Unlink
+                    } else {
+                        IconName::Link
+                    },
+                    if linked { "Unlink" } else { "Link" },
+                )
+                .tooltip(link_tooltip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_issue_link(path.clone(), number, !linked, false, cx)
+                })),
+            )
+            // Last: it shows before the issue loads and stays put.
+            .child(self.render_issue_state_button(issue, details, main_labels, cx))
+            .into_any_element()
+    }
+
+    /// An opened issue's card: its state, title (renamed in place) and
+    /// facts, and the errors of its last edits.
+    fn render_issue_header(
+        &self,
+        issue: &IssueSummary,
+        details: Option<&IssueDetails>,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = theme.muted_foreground;
+        let color = issue_color(issue.state, theme);
+        let number = issue.number;
         let comments = issue.comments;
         let meta = h_flex()
             .flex_wrap()
@@ -1287,41 +1421,6 @@ impl SuperGitApp {
             .when_some(issue.updated_at, |el, updated| {
                 el.child(format!("updated {}", ago(Some(updated))))
             });
-        // None while this worktree works on it.
-        let worktree_button = match elsewhere {
-            Some(target) => {
-                let target = target.to_path_buf();
-                Some(
-                    Button::new("issue-worktree")
-                        .label("Go to worktree")
-                        .xsmall()
-                        .ghost()
-                        .tooltip("Select the worktree that works on this issue")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_worktree(target.clone(), cx);
-                        })),
-                )
-            }
-            None if linked => None,
-            None => {
-                let ready = details.cloned();
-                Some(Button::new("issue-worktree")
-                    .label("Start worktree")
-                    .xsmall()
-                    .ghost()
-                    .disabled(ready.is_none())
-                    .tooltip(if ready.is_some() {
-                        "Create a worktree on a branch named after this issue, its text drafted for an agent"
-                    } else {
-                        "Wait for the issue's description to load"
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if let Some(details) = &ready {
-                            this.start_issue_worktree(details, window, cx);
-                        }
-                    })))
-            }
-        };
         v_flex()
             .flex_none()
             .px_4()
@@ -1347,67 +1446,6 @@ impl SuperGitApp {
                     .child(self.render_issue_title(issue, details, cx)),
             )
             .child(meta)
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        Button::new("issue-ask-agent")
-                            .label("Ask agent")
-                            .xsmall()
-                            .outline()
-                            .disabled(details.is_none())
-                            .tooltip(if details.is_some() {
-                                format!(
-                                    "Attach this issue to the conversation in {name} ({MOD}-shift-a)"
-                                )
-                            } else {
-                                "Wait for the issue's description to load".to_string()
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.ask_agent_about_issue(false, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new("issue-open-browser")
-                            .label("Open on GitHub")
-                            .xsmall()
-                            .ghost()
-                            .tooltip("See this issue in your browser")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let r = launch::open_url(&url);
-                                this.report(r, "Opened in browser", cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("issue-copy-url")
-                            .label("Copy URL")
-                            .xsmall()
-                            .ghost()
-                            .tooltip("Put this issue's GitHub link on the clipboard")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                                this.flash("Copied issue URL", false, cx);
-                            })),
-                    )
-                    .children(worktree_button)
-                    .child(
-                        Button::new("issue-link")
-                            .label(if linked {
-                                format!("Unlink from {name}")
-                            } else {
-                                format!("Link to {name}")
-                            })
-                            .xsmall()
-                            .ghost()
-                            .tooltip(link_tooltip)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_issue_link(path.clone(), number, !linked, false, cx)
-                            })),
-                    )
-                    // Last: it shows before the issue loads and stays put.
-                    .child(self.render_issue_state_button(issue, details, cx)),
-            )
             .children(self.render_issue_header_error(number, theme))
             .into_any_element()
     }

@@ -97,6 +97,11 @@ gpui_kit::assets::icon_assets!(
         CircleDot,
         // Renaming an issue.
         Pencil,
+        // An opened pull request's or issue's bar: linking it to the
+        // worktree, asking the agent about it.
+        Link,
+        Unlink,
+        MessageSquarePlus,
         // The radio: its player, its playlist and the rail's square.
         Music,
         ListMusic,
@@ -199,6 +204,12 @@ mod tests {
             IconName::ChevronUp,
             // Renaming an issue.
             IconName::Pencil,
+            // An opened pull request's or issue's bar.
+            IconName::Link,
+            IconName::Unlink,
+            IconName::MessageSquarePlus,
+            IconName::FolderGit2,
+            IconName::CircleDot,
             // The radio.
             IconName::Music,
             IconName::ListMusic,

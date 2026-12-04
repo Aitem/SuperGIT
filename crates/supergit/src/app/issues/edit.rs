@@ -991,11 +991,14 @@ impl SuperGitApp {
             .into_any_element()
     }
 
-    /// Close (as completed or as not planned) or Reopen.
+    /// Close (as completed or as not planned) or Reopen, in the bar over
+    /// the issue. `labels`: its name beside its icon (else only while it
+    /// runs: "Closing…").
     pub(super) fn render_issue_state_button(
         &self,
         issue: &IssueSummary,
         details: Option<&IssueDetails>,
+        labels: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let number = issue.number;
@@ -1008,8 +1011,11 @@ impl SuperGitApp {
                 "GitHub does not let you reopen this issue",
             );
             return Button::new("issue-state")
-                .label(running.unwrap_or("Reopen"))
-                .xsmall()
+                .icon(IconName::CircleDot)
+                .when_some(running.or(labels.then_some("Reopen")), |button, label| {
+                    button.label(label)
+                })
+                .small()
                 .ghost()
                 .disabled(off.is_some())
                 .tooltip(off.unwrap_or("Open this issue again"))
@@ -1025,8 +1031,12 @@ impl SuperGitApp {
         );
         let owner = cx.entity();
         Button::new("issue-state")
-            .label(running.map_or_else(|| "Close ▾".to_string(), str::to_string))
-            .xsmall()
+            .icon(IconName::CircleCheck)
+            .when_some(running.or(labels.then_some("Close")), |button, label| {
+                button.label(label)
+            })
+            .dropdown_caret(running.is_none())
+            .small()
             .ghost()
             .disabled(off.is_some())
             .tooltip(off.unwrap_or("Close this issue as completed or as not planned"))
@@ -1034,7 +1044,7 @@ impl SuperGitApp {
             .into_any_element()
     }
 
-    /// The title's and the state's errors, under the header's buttons.
+    /// The title's and the state's errors, at the foot of the issue's card.
     pub(super) fn render_issue_header_error(
         &self,
         number: u64,

@@ -29,6 +29,11 @@ const CLOSED_DETAILS_REFRESH: Duration = Duration::from_secs(300);
 const WORKTREE_REFRESH: Duration = Duration::from_secs(60);
 /// A failed diff is retried this often while its tab is open.
 const PATCH_RETRY: Duration = Duration::from_secs(60);
+
+/// An opened PR's bar with labels on its actions (they take about 480px):
+/// below it they show only their icons (and tooltips), so all fit beside a
+/// narrow conversation.
+const PR_ACTION_LABELS: f32 = 520.;
 /// Pull request diffs kept loaded (the shown one included).
 const CACHED_PATCHES: usize = 4;
 const SEARCH_DELAY: Duration = Duration::from_millis(400);
@@ -606,7 +611,7 @@ impl SuperGitApp {
     }
 
     /// The PR the worktree shows in place of its list.
-    fn opened_pr(&self, path: &Path) -> Option<u64> {
+    pub(super) fn opened_pr(&self, path: &Path) -> Option<u64> {
         self.pulls.opened.get(path).copied()
     }
 
@@ -1666,11 +1671,13 @@ impl SuperGitApp {
         self.render_pr_list(info, &visible, selected, &theme, cx)
     }
 
-    /// The bar over an opened PR: back to the list, its neighbours there.
-    fn render_pr_bar(
+    /// The review panel's header over an opened PR: back to the list, its
+    /// neighbours there.
+    pub(super) fn pr_drill(
         &self,
         info: &WorktreeInfo,
         number: u64,
+        window_buttons: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let numbers: Vec<u64> = self
@@ -1679,13 +1686,15 @@ impl SuperGitApp {
             .map(|pr| pr.number)
             .collect();
         let path = info.wt.path.clone();
-        self.render_drill_bar(
-            super::drill::DrillBar {
+        self.render_drill_header(
+            super::drill::Drill {
                 id: "pr",
                 list: "Pull requests",
                 item: "pull request",
+                number,
                 neighbors: super::drill::Neighbors::of(&numbers, number),
             },
+            window_buttons,
             |this, cx| this.close_pr(cx),
             move |this, number, cx| this.open_pr(path.clone(), number, cx),
             cx,
@@ -1746,8 +1755,9 @@ impl SuperGitApp {
             .collect();
         let own_path = path.clone();
         let all_path = path.clone();
-        // The search over the list, as tall as the other panels' first bars
-        // (an opened PR's bar takes its place); the scope under it.
+        // The search over the list, under the panel's header and as tall
+        // as the other panels' first bars (an opened PR's actions take its
+        // place); the scope under it.
         let search = toolbar(theme).child(
             Input::new(&self.pulls.search)
                 .small()
@@ -1901,7 +1911,8 @@ impl SuperGitApp {
             .into_any_element()
     }
 
-    /// An opened PR: the bar back to the list, its header, tabs and body.
+    /// An opened PR (the panel's header leads back to the list): the bar
+    /// of its actions, its card, tabs and body.
     fn render_pr_details(
         &self,
         info: &WorktreeInfo,
@@ -1910,7 +1921,6 @@ impl SuperGitApp {
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let bar = self.render_pr_bar(info, number, cx);
         let loaded = self.pulls.details.get(&number);
         let details = loaded.and_then(|l| l.details.value());
         let listed = self.listed_pr(info, number);
@@ -1928,12 +1938,14 @@ impl SuperGitApp {
                     .child(format!("Loading pull request #{number}…"))
                     .into_any_element(),
             };
+            // The bar keeps its place while the PR loads.
             return v_flex()
                 .size_full()
-                .child(bar)
+                .child(toolbar(theme))
                 .child(state)
                 .into_any_element();
         };
+        let bar = self.render_pr_actions(info, pr, width, cx);
         let error = loaded.and_then(|l| l.details.error()).map(|error| {
             self.render_data_notice(
                 if details.is_some() {
@@ -2031,7 +2043,7 @@ impl SuperGitApp {
                     .absolute()
                     .inset_0()
                     .child(bar)
-                    .child(self.render_pr_header(info, pr, details, theme, cx))
+                    .child(self.render_pr_header(pr, details, theme))
                     .children(error)
                     .child(tabs)
                     .child(body),
@@ -2275,16 +2287,18 @@ impl SuperGitApp {
             .child(div().flex_1().min_h_0().child(content))
             .into_any_element()
     }
-    fn render_pr_header(
+    /// The bar over an opened PR: what can be done with it (its page, its
+    /// link, a worktree for it, linking it to this worktree). `width`: the
+    /// bar's; below `PR_ACTION_LABELS` the buttons show only their icons.
+    fn render_pr_actions(
         &self,
         info: &WorktreeInfo,
         pr: &PullRequest,
-        details: Option<&PrDetails>,
-        theme: &gpui_kit::component::Theme,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let muted = theme.muted_foreground;
-        let color = pr_color(pr.state, theme);
+        let theme = cx.theme().clone();
+        let labels = width >= PR_ACTION_LABELS;
         let url = pr.url.clone();
         let copy_url = pr.url.clone();
         let number = pr.number;
@@ -2308,10 +2322,88 @@ impl SuperGitApp {
                 pr.head_branch
             )
         } else if linked {
-            format!("Linked to {name} by hand")
+            format!("Linked to {name} by hand: unlink to hide it from {name}")
         } else {
             format!("Show it among {name}'s pull requests")
         };
+        let action = |id: &'static str, icon: IconName, label: &'static str| {
+            Button::new(id)
+                .icon(icon)
+                .when(labels, |button| button.label(label))
+                .small()
+                .ghost()
+        };
+        toolbar(&theme)
+            .gap_1()
+            .child(
+                action("pr-open-browser", IconName::ExternalLink, "Open on GitHub")
+                    .tooltip("See this pull request in your browser")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let r = launch::open_url(&url);
+                        this.report(r, "Opened in browser", cx);
+                    })),
+            )
+            .child(
+                action("pr-copy-url", IconName::Copy, "Copy URL")
+                    .tooltip("Put this pull request's GitHub link on the clipboard")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        this.flash("Copied pull request URL", false, cx);
+                    })),
+            )
+            .when_some(checkout, |el, pr| {
+                let exists = worktree.is_some();
+                el.child(
+                    action(
+                        "pr-worktree",
+                        IconName::FolderGit2,
+                        if exists {
+                            "Go to worktree"
+                        } else if can_review_fork {
+                            "Review in worktree"
+                        } else {
+                            "Check out as worktree"
+                        },
+                    )
+                    .tooltip(if exists {
+                        "Select the pull request’s worktree".into()
+                    } else if can_review_fork {
+                        "Create a local review branch at this fork’s commit".into()
+                    } else {
+                        format!("Create a worktree on {}", pr.head_branch)
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.checkout_pr(&pr, window, cx)),
+                    ),
+                )
+            })
+            .child(
+                action(
+                    "pr-link",
+                    if linked {
+                        IconName::Unlink
+                    } else {
+                        IconName::Link
+                    },
+                    if linked { "Unlink" } else { "Link" },
+                )
+                .tooltip(link_tooltip)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_pr_link(path.clone(), number, !linked, cx)
+                })),
+            )
+            .into_any_element()
+    }
+
+    /// An opened PR's card: its state, title and facts.
+    fn render_pr_header(
+        &self,
+        pr: &PullRequest,
+        details: Option<&PrDetails>,
+        theme: &gpui_kit::component::Theme,
+    ) -> AnyElement {
+        let muted = theme.muted_foreground;
+        let color = pr_color(pr.state, theme);
         let meta = h_flex()
             .flex_wrap()
             .gap_x_2()
@@ -2384,72 +2476,6 @@ impl SuperGitApp {
                     ),
             )
             .child(meta)
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        Button::new("pr-open-browser")
-                            .label("Open on GitHub")
-                            .xsmall()
-                            .outline()
-                            .tooltip("See this pull request in your browser")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let r = launch::open_url(&url);
-                                this.report(r, "Opened in browser", cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("pr-copy-url")
-                            .label("Copy URL")
-                            .xsmall()
-                            .ghost()
-                            .tooltip("Put this pull request's GitHub link on the clipboard")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                                this.flash("Copied pull request URL", false, cx);
-                            })),
-                    )
-                    .when_some(checkout, |el, pr| {
-                        let exists = worktree.is_some();
-                        el.child(
-                            Button::new("pr-worktree")
-                                .label(if exists {
-                                    "Go to worktree"
-                                } else if can_review_fork {
-                                    "Review in worktree"
-                                } else {
-                                    "Check out as worktree"
-                                })
-                                .xsmall()
-                                .ghost()
-                                .tooltip(if exists {
-                                    "Select the pull request’s worktree".into()
-                                } else if can_review_fork {
-                                    "Create a local review branch at this fork’s commit".into()
-                                } else {
-                                    format!("Create a worktree on {}", pr.head_branch)
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.checkout_pr(&pr, window, cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("pr-link")
-                            .label(if linked {
-                                format!("Unlink from {name}")
-                            } else {
-                                format!("Link to {name}")
-                            })
-                            .xsmall()
-                            .ghost()
-                            .tooltip(link_tooltip)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_pr_link(path.clone(), number, !linked, cx)
-                            })),
-                    ),
-            )
             .into_any_element()
     }
 
