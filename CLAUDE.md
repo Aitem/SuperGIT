@@ -32,7 +32,8 @@ Platform differences stay behind small seams; keep both working:
 - Window chrome: on macOS the side panels reach the window's top edge
   (`FULL_HEIGHT_PANELS`) and the window buttons sit in the first row: the
   sidebar's header, or beside its rail when it is collapsed: the
-  worktree's header (`sync_window_buttons`). A row they sit in starts `WINDOW_BUTTONS_INSET`
+  worktree's header, or the review panel's while the conversation is
+  hidden (`sync_window_buttons`). A row they sit in starts `WINDOW_BUTTONS_INSET`
   further right and moves the window through `window_drag_area`. Elsewhere,
   and on macOS without a sidebar, a `TitleBar` row spans the window. Keep
   gpui-component's `TitleBar` out of columns: it is never narrower than its
@@ -522,17 +523,24 @@ never commit, push or create worktrees there without asking.
   `IconName` (lucide) draws nothing until it is listed in
   `icons::ExtraIcons` (and in the `icons_used_by_the_app_are_embedded`
   test).
-- **Window columns**: sidebar | worktree column. The worktree column: its
-  header (`repo / worktree /` the conversation's agent mark and title)
-  across it to the window's right edge; under it the conversation with the
-  Git bar over it (`render_git_bar`: Fetch, Pull, Push, Rebase, Delete at
-  its left edge — icons only when narrow — then upstream, ahead/behind,
-  staged), right of it
-  the review panel, and the right rail at the edge; then the terminal
-  panel and the status bar, full width. While the conversation is hidden
-  (`cmd-l`) the Git bar spans the review panel.
+- **Window columns**: sidebar | worktree column. The worktree column:
+  the conversation's column, right of it the review panel's, and the
+  right rail at the edge, from the column's top (the window's on macOS)
+  like the collapsed sidebar's at the left; then the terminal panel and
+  the status bar, full width. Both columns read the same way: a header
+  (`header_row`, 48px: what it shows) over a bar (`toolbar`, 41px: its
+  tools) over the content. The conversation's: the worktree's header
+  (`repo / worktree /` the conversation's agent mark and title), the Git
+  bar (`render_git_bar`: Fetch, Pull, Push, Rebase, Delete at its left
+  edge — icons only when narrow — then upstream, ahead/behind, staged),
+  the conversation. The review panel's: its header
+  (`render_review_header`: the panel's name; Back, the list and the item
+  for an opened PR or issue), then the panel's first bar. While the
+  conversation is hidden (`cmd-l`) its column goes, Git bar included,
+  and the review panel's fills the room.
 - **Review panel and right rail**: the rail (`render_review_rail`) holds
-  History, Changes, Pull requests, Issues and Files squares (`ReviewTab`);
+  History, Changes, Pull requests, Issues and Files squares (`ReviewTab`,
+  `ReviewTab::title` names them), a line under each as in the sidebar's;
   a click shows
   that panel right of the conversation, a click on the shown one hides
   it. `RepositoryView::review_open` / `review_tab` / `review_width`
@@ -559,10 +567,13 @@ never commit, push or create worktrees there without asking.
   (a NUL in the first 8000 bytes) and submodules show a note instead.
 - **Pull requests and Issues** (`app/pulls.rs`, `app/issues.rs`): a list
   (search bar, then "This worktree · n" / "All · n") whose row opens the
-  item in the list's place, the panel's full width (`app/drill.rs`): a
-  bar over it goes back (`ReviewBack`: `cmd-[`, `alt-left` on Linux;
-  View ▸ Back to List) and steps to its neighbours in the list, which
-  keeps its scroll and highlights the item opened last. Per worktree:
+  item in the list's place, the panel's full width (`app/drill.rs`): the
+  panel's header then leads back (`ReviewBack`: `cmd-[`, `alt-left` on
+  Linux; View ▸ Back to List) and steps to its neighbours in the list,
+  which keeps its scroll and highlights the item opened last. The bar
+  under it holds the item's actions (Open on GitHub, Copy URL, worktree,
+  Link; an issue's Ask agent and Close / Reopen too), icons only when
+  narrow; the card under that its state, title and facts. Per worktree:
   `selected` (highlight) and `opened`. Issues load only while their tab
   is on screen (one GraphQL call: open + recently closed;
   `sg_github::list_issues`). A worktree's issues: the one its branch

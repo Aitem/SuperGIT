@@ -32,8 +32,8 @@ Controls stay where the hand left them.
 - Showing/hiding a panel, loading, selecting, a counter changing, a hover —
   none of these may move other controls. A bar that holds toggles spans the
   area it controls and stays put whether its panel shows or not (the
-  worktree's header spans the whole column; the right rail sits under it,
-  its squares fixed at the edge).
+  right rail runs from the top at the window's edge, its squares fixed;
+  the headers beside it end at it).
 - Reserve space for things that come and go: a fixed slot for a count or a
   spinner, the count inside the search field (not a second line under it).
 - Loading keeps the layout: same rows and bars, placeholder content, the
@@ -43,11 +43,14 @@ Controls stay where the hand left them.
 
 ## 3. Hierarchy: top-down, general to specific
 
-The window reads top to bottom, each level narrower than the one above:
-worktree header (what and where: `repo / worktree /` the conversation) →
-the conversation and the review panel the right rail opens (History,
-Changes, Pull requests, Issues) → each column's bar (the conversation's Git bar:
-branch state and actions; search, filters, view options) → content.
+The window reads top to bottom, each level narrower than the one above.
+Every column has the same three floors: a header that says what it shows
+(the conversation's: `repo / worktree /` the conversation; the review
+panel's: "History", or Back + "Pull requests / #140" for an opened item)
+→ its bar of tools (the conversation's Git bar: branch state and actions;
+the panel's search, filters, view options, an opened item's actions) →
+content. The right rail opens the review panel (History, Changes, Pull
+requests, Issues, Files).
 
 - A control lives at the level it acts on. Branch actions go in the Git
   bar, not in a commit's card. A diff's layout goes above that diff.
