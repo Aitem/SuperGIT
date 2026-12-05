@@ -110,10 +110,8 @@ gpui_kit::assets::icon_assets!(
         SkipForward,
         Volume2,
         VolumeX,
-        // The Files panel: its square, closing folders, wrapping lines,
-        // Markdown's source.
+        // The Files panel: its square, wrapping lines, Markdown's source.
         Files,
-        ChevronsDownUp,
         TextWrap,
         Code
     ]
@@ -223,7 +221,6 @@ mod tests {
             IconName::Settings,
             // The Files panel.
             IconName::Files,
-            IconName::ChevronsDownUp,
             IconName::TextWrap,
             IconName::Code,
             IconName::File,

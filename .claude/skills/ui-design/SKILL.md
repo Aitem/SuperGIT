@@ -49,8 +49,8 @@ Every column has the same three floors: a header that says what it shows
 panel's: "History", or Back + "Pull requests / #140" for an opened item)
 → its bar of tools (the conversation's Git bar: branch state and actions;
 the panel's search, filters, view options, an opened item's actions) →
-content. The right rail opens the review panel (History, Changes, Pull
-requests, Issues, Files).
+content. The right rail holds the plugins (History, Changes, Pull
+requests, Issues, Files); each opens its panel right of the conversation.
 
 - A control lives at the level it acts on. Branch actions go in the Git
   bar, not in a commit's card. A diff's layout goes above that diff.
