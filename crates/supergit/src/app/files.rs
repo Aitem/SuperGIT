@@ -447,11 +447,6 @@ impl SuperGitApp {
         });
     }
 
-    fn collapse_folders(&mut self, cx: &mut Context<Self>) {
-        self.browser.rows = None;
-        self.update_browser_view(cx, |view| view.browser_dirs.clear());
-    }
-
     /// Builds the rows for the listing, the open folders and the query when
     /// they changed since the last build.
     fn update_browser_rows(&mut self, worktree: &Path, cx: &App) {
@@ -549,10 +544,10 @@ impl SuperGitApp {
 
     // ---- rendering ---------------------------------------------------------
 
-    /// The panel, laid out like a diff beside its file list (Changes, a
-    /// commit): the file's bar across the panel — its first button shows or
-    /// hides the tree, so it stays put — then the tree, keeping its saved
-    /// width, and right of it the file picked in it.
+    /// The plugin's panel: the tree, keeping its saved width, and right of
+    /// it the file picked in it under the file's bar, level with the tree's
+    /// search (its first button shows or hides the tree). With the tree
+    /// hidden the file and its bar take the width.
     pub(super) fn render_files(
         &mut self,
         info: &WorktreeInfo,
@@ -564,7 +559,13 @@ impl SuperGitApp {
         let tree_open = self.repository_view().files_tree_open;
         let bar = self.render_file_bar(tree_open, cx);
         let content = self.render_file_content(tree_open, window, cx);
-        let body = if tree_open {
+        let file = v_flex()
+            .size_full()
+            .min_w_0()
+            .child(bar)
+            .child(div().flex_1().min_h_0().min_w_0().child(elastic(content)))
+            .into_any_element();
+        if tree_open {
             let tree = self.render_file_tree(info, cx);
             let max = (width - 180.).clamp(140., 600.);
             h_resizable("files-layout")
@@ -582,18 +583,12 @@ impl SuperGitApp {
                 .child(
                     resizable_panel()
                         .size_range(px(180.)..Pixels::MAX)
-                        .child(elastic(content)),
+                        .child(elastic(file)),
                 )
                 .into_any_element()
         } else {
-            content
-        };
-        v_flex()
-            .size_full()
-            .min_w_0()
-            .child(bar)
-            .child(v_flex().flex_1().min_h_0().child(body))
-            .into_any_element()
+            file
+        }
     }
 
     /// Shows or hides the tree beside the file.
@@ -619,48 +614,28 @@ impl SuperGitApp {
             .as_ref()
             .and_then(|rows| rows.matched)
             .zip(self.browser.listing.value().map(|l| l.files.len()));
-        let any_open = self
-            .repository_view()
-            .worktrees
-            .get(info.path())
-            .is_some_and(|view| !view.browser_dirs.is_empty());
-        let bar = toolbar(&theme)
-            .gap_1()
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&self.browser.search)
-                        .small()
-                        .cleanable(true)
-                        .prefix(
-                            Icon::new(IconName::Search)
-                                .small()
-                                .text_color(theme.muted_foreground),
-                        )
-                        // In the field: the bar keeps its height.
-                        .when_some(searching, |input, (matched, total)| {
-                            input.suffix(
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{matched} of {total}")),
-                            )
-                        }),
-                ),
-            )
-            .child(
-                Button::new("files-collapse")
-                    .icon(IconName::ChevronsDownUp)
+        let bar = toolbar(&theme).gap_1().child(
+            div().flex_1().min_w_0().child(
+                Input::new(&self.browser.search)
                     .small()
-                    .ghost()
-                    .disabled(!any_open)
-                    .tooltip(if any_open {
-                        "Close every folder"
-                    } else {
-                        "Every folder is closed"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.collapse_folders(cx))),
-            );
+                    .cleanable(true)
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    )
+                    // In the field: the bar keeps its height.
+                    .when_some(searching, |input, (matched, total)| {
+                        input.suffix(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{matched} of {total}")),
+                        )
+                    }),
+            ),
+        );
         let column = v_flex().size_full().min_w_0().child(bar);
         let listing = self.browser.listing.value().cloned();
         let error = self.browser.listing.error().map(str::to_string);
@@ -816,8 +791,9 @@ impl SuperGitApp {
         .into_any_element()
     }
 
-    /// The bar across the panel: the tree's toggle, then the shown file's
-    /// path, view options, open and close.
+    /// The bar over the file, right of the tree and as tall as its search
+    /// bar: the tree's toggle, then the shown file's path, view options,
+    /// open and close.
     fn render_file_bar(&self, tree_open: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let toggle = Button::new("files-tree-toggle")

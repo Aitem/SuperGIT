@@ -3897,9 +3897,10 @@ impl SuperGitApp {
     }
 
     /// Changes beside their file list (Changes, the selected commit or pull
-    /// request): the diff's bar across both (the list's toggle first, so it
-    /// stays put), then the list beside the diff while it shows. `files`
-    /// lists them, asked only then; `width` is the area's.
+    /// request): the list while it shows, and right of it the diff under its
+    /// bar, level with the list's filter (the bar's first button shows or
+    /// hides the list). With the list hidden the diff and its bar take the
+    /// width. `files` lists them, asked only then; `width` is the area's.
     fn render_review_changes(
         &self,
         list: FileList,
@@ -3907,7 +3908,13 @@ impl SuperGitApp {
         cx: &mut Context<Self>,
         files: impl FnOnce(&Self, &mut Context<Self>) -> Vec<FileChange>,
     ) -> AnyElement {
-        let body = if self.files_open(list) {
+        let diff = v_flex()
+            .size_full()
+            .min_w_0()
+            .child(self.render_diff_toolbar(list, cx))
+            .child(self.render_diff_body(list, cx))
+            .into_any_element();
+        if self.files_open(list) {
             let files = files(self, cx);
             let theme = cx.theme().clone();
             let view = self.repository_view();
@@ -3947,18 +3954,12 @@ impl SuperGitApp {
                 .child(
                     resizable_panel()
                         .size_range(px(180.)..Pixels::MAX)
-                        .child(elastic(self.render_diff_body(list, cx))),
+                        .child(elastic(diff)),
                 )
                 .into_any_element()
         } else {
-            self.render_diff_body(list, cx)
-        };
-        v_flex()
-            .size_full()
-            .min_w_0()
-            .child(self.render_diff_toolbar(list, cx))
-            .child(v_flex().flex_1().min_h_0().child(body))
-            .into_any_element()
+            diff
+        }
     }
 
     /// Whether `list`'s files show beside its diff.
@@ -4045,8 +4046,9 @@ impl SuperGitApp {
             .into_any_element()
     }
 
-    /// The file list's toggle, Unified/Split and the difftastic switch
-    /// (also in Settings).
+    /// The bar over a diff, as tall as the file list's filter bar beside
+    /// it: the list's toggle, Unified/Split and the difftastic switch (also
+    /// in Settings).
     fn render_diff_toolbar(&self, list: FileList, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let key = list as usize;

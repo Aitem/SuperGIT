@@ -523,9 +523,18 @@ never commit, push or create worktrees there without asking.
   `IconName` (lucide) draws nothing until it is listed in
   `icons::ExtraIcons` (and in the `icons_used_by_the_app_are_embedded`
   test).
+- **Plugins** — the word for the right rail's items: History, Changes,
+  Pull requests, Issues, Files. Each opens its panel right of the
+  conversation (the plugin's panel). In code they are still the review
+  tabs: `ReviewTab` (one per plugin, `ReviewTab::title` names it), the
+  review panel (`render_review_panel`, `render_review_column`,
+  `RepositoryView::review_open` / `review_tab` / `review_width`). Say
+  "plugin" in docs, comments and talk; a new rail item is a new plugin.
+  (Not Claude Code's plugins, such as the terminal's generated theme
+  plugin.)
 - **Window columns**: sidebar | worktree column. The worktree column:
-  the conversation's column, right of it the review panel's, and the
-  right rail at the edge, from the column's top (the window's on macOS)
+  the conversation's column, right of it the plugin's panel, and the
+  right rail of plugins at the edge, from the column's top (the window's on macOS)
   like the collapsed sidebar's at the left; then the terminal panel and
   the status bar, full width. Both columns read the same way: a header
   (`header_row`, 48px: what it shows) over a bar (`toolbar`, 41px: its
@@ -533,17 +542,15 @@ never commit, push or create worktrees there without asking.
   (`repo / worktree /` the conversation's agent mark and title), the Git
   bar (`render_git_bar`: Fetch, Pull, Push, Rebase, Delete at its left
   edge — icons only when narrow — then upstream, ahead/behind, staged),
-  the conversation. The review panel's: its header
-  (`render_review_header`: the panel's name; Back, the list and the item
+  the conversation. The plugin's panel: its header
+  (`render_review_header`: the plugin's name; Back, the list and the item
   for an opened PR or issue), then the panel's first bar. While the
   conversation is hidden (`cmd-l`) its column goes, Git bar included,
-  and the review panel's fills the room.
-- **Review panel and right rail**: the rail (`render_review_rail`) holds
-  History, Changes, Pull requests, Issues and Files squares (`ReviewTab`,
-  `ReviewTab::title` names them), a line under each as in the sidebar's;
-  a click shows
-  that panel right of the conversation, a click on the shown one hides
-  it. `RepositoryView::review_open` / `review_tab` / `review_width`
+  and the plugin's panel fills the room.
+- **Right rail and plugin panels**: the rail (`render_review_rail`)
+  holds a square per plugin, a line under each as in the sidebar's; a
+  click shows that plugin's panel right of the conversation, a click on
+  the shown one hides it. `RepositoryView::review_open` / `review_tab` / `review_width`
   (the panel keeps its width when the window resizes; the conversation
   takes the rest). `cmd-shift-h` toggles History; `cmd-l` hides the
   conversation so the panel fills the room (opening it if hidden), and
@@ -552,20 +559,21 @@ never commit, push or create worktrees there without asking.
   `history_height`), picked again or closed (×) it goes, and opening
   History starts on the tree alone. History loads only while it is on
   screen.
-- **Files** (`app/files.rs`, `cmd-shift-e`): the worktree's files as a
+- **Files plugin** (`app/files.rs`, `cmd-shift-e`): the worktree's files as a
   tree (`sg_git::list_files`: tracked + untracked not ignored; folders
   closed until opened, a `uniform_list`), searchable by path; changed
   files carry their status letter, folders holding changes a dot. A file
-  picked in it opens right of it, laid out like a diff beside its file
-  list: the bar across both, its first button hides the tree
-  (`files_tree_open`, `files_width`); code read-only in gpui-kit's `Editor` (syntect
+  picked in it opens right of it under the file's bar (path, wrap,
+  Markdown view, open, close), level with the tree's search bar; the
+  bar's first button hides the tree, and the file and its bar take the
+  width (`files_tree_open`, `files_width`); code read-only in gpui-kit's `Editor` (syntect
   colors via `syntax::language_name`, line numbers, `cmd-f`), Markdown
   rendered (relative images beside the file) or as source. Listing and
   file are read again each poll while the panel shows (the code keeps its
   scroll); open folders and the shown file are saved per worktree
   (`WorktreeView::browser_dirs`, `browser_file`). Over 2 MB, binary
   (a NUL in the first 8000 bytes) and submodules show a note instead.
-- **Pull requests and Issues** (`app/pulls.rs`, `app/issues.rs`): a list
+- **Pull requests and Issues plugins** (`app/pulls.rs`, `app/issues.rs`): a list
   (search bar, then "This worktree · n" / "All · n") whose row opens the
   item in the list's place, the panel's full width (`app/drill.rs`): the
   panel's header then leads back (`ReviewBack`: `cmd-[`, `alt-left` on
@@ -698,8 +706,10 @@ never commit, push or create worktrees there without asking.
 - **Diffs**: gpui-kit's `Diff` with its `syntect` feature (syntax colors;
   `syntax::parse_patch` names languages its detector misses, e.g. Clojure).
   Every diff beside a file list (Changes, a commit, a PR's Files) is
-  `render_review_changes`: the diff's bar across list and diff, its first
-  button shows or hides the list (`changes_files_open`,
+  `render_review_changes`: the list, and right of it the diff under its
+  bar, level with the list's filter bar (as the Files plugin's file bar
+  beside its tree); the bar's first button shows or hides the list, and
+  the diff and its bar then take the width (`changes_files_open`,
   `commit_files_open`, `pull_files_open`; a commit's starts hidden).
   Unified/Split and "show with difftastic" live in `settings.json`
   (`diff_layout`, `difftastic`) and the toolbar above each diff. The
