@@ -173,9 +173,14 @@ launches the TUI with nothing typed in. Design notes: docs/EMBEDDED_TERMINAL.md.
   frame stays up while a program holds output (mode 2026, 1 s timeout).
 - Launch: `claude --session-id <new uuid>` / `--resume <id>` in the
   session's cwd, plus `--plugin-dir <support>/claude-terminal/plugin
-  --settings <support>/claude-terminal/settings.json`: a generated plugin
-  with themes `supergit:light|dark` built from the GPUI theme, picked per
-  appearance (`custom:supergit:dark`). Nothing in `~/.claude` changes.
+  --settings '{"theme":"custom:supergit:dark"}'`: a generated plugin with
+  themes `supergit:light|dark` (an ANSI base, overrides `ansi256(100…118)`),
+  picked by the appearance the terminal's first run started in (restarts
+  keep it). Claude never reloads its theme, so the colors live in the
+  terminal: Claude terminals (`theme::Palette::Claude`) set palette entries
+  100–118 from the GPUI theme and keep the ANSI neutrals' roles of that
+  appearance, and an appearance change recolors what Claude drew,
+  scrollback diffs included. Nothing in `~/.claude` changes.
   Session/terminal variables of the parent (`CLAUDECODE`, `TMUX`, …) are
   removed; `TERM=xterm-256color`, `TERM_PROGRAM=SuperGIT`.
 - Status: Claude Code asks `OSC 7501 ; ?` and then reports working /
@@ -213,7 +218,9 @@ launches the TUI with nothing typed in. Design notes: docs/EMBEDDED_TERMINAL.md.
   `$SUPERGIT_STATE_DIR/settings.json`, then `SUPERGIT_DEBUG_CHAT=new` (or
   `resume`, `prompt:…`) in a screenshot build; `SUPERGIT_DEBUG_TERMINAL=select`
   also drags a selection over the first rows once the TUI is ready, `=menu`
-  then right-clicks it (the context menu).
+  then right-clicks it (the context menu), `=appearance` switches the app
+  to the other appearance (unsaved) 6 s after it (with `resume`: a history
+  drawn in one appearance, shown in the other).
 
 ## Native Codex (sg_codex)
 

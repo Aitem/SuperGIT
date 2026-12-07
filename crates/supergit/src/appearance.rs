@@ -53,6 +53,19 @@ pub fn system_appearance_changed(window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Screenshot builds: the other appearance, not saved
+/// (`SUPERGIT_DEBUG_TERMINAL=appearance`).
+#[cfg(feature = "screenshot")]
+pub fn debug_flip(cx: &mut App) {
+    use gpui_kit::component::ActiveTheme as _;
+    let other = if cx.theme().is_dark() {
+        Appearance::Light
+    } else {
+        Appearance::Dark
+    };
+    apply(other, None, cx);
+}
+
 fn apply(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
     match appearance {
         Appearance::System => Theme::sync_system_appearance(window, cx),

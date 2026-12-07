@@ -117,7 +117,8 @@ impl SuperGitApp {
             return shell.view.clone();
         }
         let spawn = crate::terminal::shell_in(path);
-        let view = cx.new(|cx| TerminalView::new(spawn, window, cx));
+        let palette = crate::terminal::theme::Palette::Standard;
+        let view = cx.new(|cx| TerminalView::new(spawn, palette, window, cx));
         let subscription = cx.subscribe_in(&view, window, Self::on_shell_event);
         let root = self
             .active_root()

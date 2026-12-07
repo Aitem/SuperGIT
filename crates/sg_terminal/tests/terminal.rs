@@ -71,6 +71,36 @@ fn queries_get_replies_and_theme_colors_apply() {
 }
 
 #[test]
+fn host_palette_entries_recolor_the_scrollback() {
+    let first = Rgb::new(10, 200, 30);
+    let mut colors = Colors {
+        palette: vec![(100, first)],
+        ..Colors::default()
+    };
+    let mut term = Terminal::new(SIZE, &colors).unwrap();
+    term.feed(b"\x1b[38;5;100;48;5;100mtint\x1b[0m\r\n");
+    let run = term.screen().unwrap().lines[0][0].clone();
+    assert_eq!(
+        (run.text.as_str(), run.fg, run.bg),
+        ("tint", first, Some(first))
+    );
+    // Into the scrollback, then a new theme: the line takes its colors.
+    term.feed("\r\n".repeat(usize::from(SIZE.rows)).as_bytes());
+    let second = Rgb::new(200, 10, 30);
+    colors.palette = vec![(100, second)];
+    term.set_colors(&colors).unwrap();
+    term.scroll(-10);
+    let screen = term.screen().unwrap();
+    let run = screen
+        .lines
+        .iter()
+        .flatten()
+        .find(|run| run.text == "tint")
+        .expect("the line is back in view");
+    assert_eq!((run.fg, run.bg), (second, Some(second)));
+}
+
+#[test]
 fn keys_follow_the_programs_keyboard_mode() {
     let mut term = Terminal::new(SIZE, &Colors::default()).unwrap();
     let enter = KeyInput {

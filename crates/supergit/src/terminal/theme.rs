@@ -2,12 +2,17 @@
 //! same colors.
 //!
 //! The terminal's default colors and 16-color palette come from the GPUI
-//! theme (and follow it live). Claude Code draws in its own truecolor
-//! palette, so SuperGIT also writes two Claude themes built from the app's
-//! colors, shipped as a tiny plugin it passes with `--plugin-dir`, and picks
-//! one per launch with `--settings <file>` (`{"theme": "custom:supergit:dark"}`).
-//! Nothing in `~/.claude` changes. Claude loads plugin themes a moment after
-//! start: until then (the welcome banner) it uses its built-in dark theme.
+//! theme (and follow it live). Claude Code reads its theme once, at start,
+//! and keeps what it drew in the colors it named then. So SuperGIT's two
+//! Claude themes (`supergit:light`, `supergit:dark`: a tiny plugin passed
+//! with `--plugin-dir`, one picked per launch with `--settings`) name
+//! palette entries, never fixed colors: Claude's ANSI themes as the base,
+//! and SuperGIT's colors at entries its Claude terminals reserve
+//! (`ansi256(N)`, [`Slot`]). When the app's theme changes, the terminal
+//! changes those entries, and everything Claude drew takes the new colors,
+//! diffs in the scrollback included. Nothing in `~/.claude` changes. Claude
+//! loads plugin themes a moment after start: until then (the welcome
+//! banner) it uses its built-in dark theme.
 
 use std::path::PathBuf;
 
@@ -18,6 +23,30 @@ use sg_terminal::{Colors, Rgb};
 
 /// The plugin's name: its themes are `supergit:light` and `supergit:dark`.
 const PLUGIN: &str = "supergit";
+
+/// How a terminal lays out its palette.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Palette {
+    /// Shells and other programs: black is dark and white is light, in
+    /// either appearance.
+    #[default]
+    Standard,
+    /// Claude Code with SuperGIT's theme for the appearance it started in
+    /// (`dark`). Its ANSI base writes text in the neutrals that read on
+    /// that background (white on dark, black on light): they keep those
+    /// roles in the app's current colors. Plus the theme's [`Slot`]s.
+    Claude { dark: bool },
+}
+
+impl Palette {
+    /// The appearance Claude started in, for a Claude terminal.
+    pub fn claude_dark(self) -> Option<bool> {
+        match self {
+            Palette::Standard => None,
+            Palette::Claude { dark } => Some(dark),
+        }
+    }
+}
 
 fn rgb(color: Hsla) -> Rgb {
     let c = Rgba::from(color);
@@ -36,22 +65,20 @@ fn blend(base: Rgb, over: Hsla, alpha: f32) -> Rgb {
     )
 }
 
-fn hex(c: Rgb) -> String {
-    format!("#{:06x}", c.to_u32())
-}
-
 /// What programs in the terminal see, from the app's current theme.
-pub fn terminal_colors(cx: &App) -> Colors {
+pub fn terminal_colors(palette: Palette, cx: &App) -> Colors {
     let theme = cx.theme();
-    colors_for(&theme.colors, theme.is_dark())
+    colors_for(&theme.colors, theme.is_dark(), palette)
 }
 
-fn colors_for(c: &ThemeColor, dark: bool) -> Colors {
+fn colors_for(c: &ThemeColor, dark: bool, palette: Palette) -> Colors {
     let background = rgb(c.background);
     let foreground = rgb(c.foreground);
     // Neutrals keep their usual roles: black is dark and white is light in
     // either appearance, so programs that pick "white on black" stay legible.
-    let (black, bright_black, white, bright_white) = if dark {
+    // Claude keeps the roles of the appearance it started in.
+    let dark_roles = palette.claude_dark().unwrap_or(dark);
+    let (black, bright_black, white, bright_white) = if dark_roles {
         (
             blend(background, c.muted, 1.),
             rgb(c.muted_foreground),
@@ -105,114 +132,206 @@ fn colors_for(c: &ThemeColor, dark: bool) -> Colors {
             rgb(bright_cyan),
             bright_white,
         ],
+        palette: match palette {
+            Palette::Standard => Vec::new(),
+            Palette::Claude { .. } => Slot::ALL
+                .iter()
+                .map(|slot| (slot.index(), slot.color(c)))
+                .collect(),
+        },
         dark,
     }
 }
 
-/// A Claude Code theme (`{name, base, overrides}`) from the app's colors.
-/// Only keys Claude knows are written; Claude's own orange stays.
-fn claude_theme(c: &ThemeColor, dark: bool) -> Value {
-    let bg = rgb(c.background);
-    let fg = rgb(c.foreground);
-    let muted_fg = rgb(c.muted_foreground);
-    let border = blend(bg, c.border, 1.);
-    let muted_bg = blend(bg, c.muted, 1.);
-    let blue = hex(rgb(c.blue));
-    let magenta = hex(rgb(c.magenta));
-    let cyan = hex(rgb(c.cyan));
-    let success = hex(rgb(c.success));
-    let danger = hex(rgb(c.danger));
-    let warning = hex(rgb(c.warning));
-    // As the app's diff view: 12% of success/danger behind changed lines,
-    // 30% behind the changed words.
-    let added = blend(bg, c.success, 0.12);
-    let removed = blend(bg, c.danger, 0.12);
+/// The first 256-color palette entry Claude's terminals reserve for
+/// SuperGIT's colors. A program there that picks these indices itself (an
+/// editor opened from Claude) gets SuperGIT's colors instead of xterm's.
+const FIRST_SLOT: u8 = 100;
+
+/// A color of the app that SuperGIT's Claude themes name, kept at palette
+/// entry `FIRST_SLOT + slot` in Claude's terminals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Text,
+    Background,
+    Muted,
+    Border,
+    Panel,
+    Hover,
+    Selection,
+    Blue,
+    Magenta,
+    Cyan,
+    Success,
+    Danger,
+    Warning,
+    Added,
+    Removed,
+    AddedDimmed,
+    RemovedDimmed,
+    AddedWord,
+    RemovedWord,
+}
+
+impl Slot {
+    const ALL: [Slot; 19] = [
+        Slot::Text,
+        Slot::Background,
+        Slot::Muted,
+        Slot::Border,
+        Slot::Panel,
+        Slot::Hover,
+        Slot::Selection,
+        Slot::Blue,
+        Slot::Magenta,
+        Slot::Cyan,
+        Slot::Success,
+        Slot::Danger,
+        Slot::Warning,
+        Slot::Added,
+        Slot::Removed,
+        Slot::AddedDimmed,
+        Slot::RemovedDimmed,
+        Slot::AddedWord,
+        Slot::RemovedWord,
+    ];
+
+    fn index(self) -> u8 {
+        FIRST_SLOT + self as u8
+    }
+
+    fn color(self, c: &ThemeColor) -> Rgb {
+        let bg = rgb(c.background);
+        // As the app's diff view: 12% of success/danger behind changed lines,
+        // 30% behind the changed words.
+        let added = blend(bg, c.success, 0.12);
+        let removed = blend(bg, c.danger, 0.12);
+        match self {
+            Slot::Text => rgb(c.foreground),
+            Slot::Background => bg,
+            Slot::Muted => rgb(c.muted_foreground),
+            Slot::Border => blend(bg, c.border, 1.),
+            Slot::Panel => blend(bg, c.muted, 1.),
+            Slot::Hover => blend(bg, c.list_hover, 1.),
+            Slot::Selection => blend(bg, c.selection, 1.),
+            Slot::Blue => rgb(c.blue),
+            Slot::Magenta => rgb(c.magenta),
+            Slot::Cyan => rgb(c.cyan),
+            Slot::Success => rgb(c.success),
+            Slot::Danger => rgb(c.danger),
+            Slot::Warning => rgb(c.warning),
+            Slot::Added => added,
+            Slot::Removed => removed,
+            Slot::AddedDimmed => blend(bg, c.success, 0.06),
+            Slot::RemovedDimmed => blend(bg, c.danger, 0.06),
+            Slot::AddedWord => blend(added, c.success, 0.3),
+            Slot::RemovedWord => blend(removed, c.danger, 0.3),
+        }
+    }
+}
+
+/// Claude's theme keys in SuperGIT's colors.
+const SLOT_KEYS: &[(&str, Slot)] = &[
+    ("text", Slot::Text),
+    ("inverseText", Slot::Background),
+    ("inactive", Slot::Muted),
+    ("inactiveShimmer", Slot::Text),
+    ("subtle", Slot::Border),
+    ("promptBorder", Slot::Muted),
+    ("promptBorderShimmer", Slot::Text),
+    ("permission", Slot::Blue),
+    ("permissionShimmer", Slot::Blue),
+    ("suggestion", Slot::Blue),
+    ("remember", Slot::Blue),
+    ("ide", Slot::Blue),
+    ("briefLabelYou", Slot::Blue),
+    ("rate_limit_fill", Slot::Blue),
+    ("rate_limit_empty", Slot::Border),
+    ("claudeBlue_FOR_SYSTEM_SPINNER", Slot::Blue),
+    ("claudeBlueShimmer_FOR_SYSTEM_SPINNER", Slot::Blue),
+    ("autoAccept", Slot::Magenta),
+    ("autoAcceptShimmer", Slot::Magenta),
+    ("skill", Slot::Magenta),
+    ("merged", Slot::Magenta),
+    ("effortUltra", Slot::Magenta),
+    ("bashBorder", Slot::Magenta),
+    ("planMode", Slot::Cyan),
+    ("background", Slot::Cyan),
+    ("success", Slot::Success),
+    ("error", Slot::Danger),
+    ("warning", Slot::Warning),
+    ("warningShimmer", Slot::Warning),
+    ("diffAdded", Slot::Added),
+    ("diffRemoved", Slot::Removed),
+    ("diffAddedDimmed", Slot::AddedDimmed),
+    ("diffRemovedDimmed", Slot::RemovedDimmed),
+    ("diffAddedWord", Slot::AddedWord),
+    ("diffRemovedWord", Slot::RemovedWord),
+    ("userMessageBackground", Slot::Panel),
+    ("userMessageBackgroundHover", Slot::Hover),
+    ("composerSidebarBackground", Slot::Panel),
+    ("bashMessageBackgroundColor", Slot::Panel),
+    ("memoryBackgroundColor", Slot::Panel),
+    ("selectionBg", Slot::Selection),
+];
+
+/// Claude's own orange (its light and dark theme's), which the ANSI bases
+/// would turn red. Mid tones, legible in either appearance.
+const ORANGE_KEYS: &[(&str, &str, &str)] = &[
+    ("claude", "#d77757", "#d77757"),
+    ("claudeShimmer", "#f59575", "#eb9f7f"),
+    ("clawd_body", "#d77757", "#d77757"),
+    ("briefLabelClaude", "#d77757", "#d77757"),
+    ("fastMode", "#ff6a00", "#ff7814"),
+    ("fastModeShimmer", "#ff9632", "#ffa546"),
+];
+
+/// SuperGIT's Claude theme (`{name, base, overrides}`) for the appearance
+/// Claude starts in. Only keys Claude knows are written.
+fn claude_theme(dark: bool) -> Value {
     let mut overrides = Map::new();
-    let mut set = |key: &str, value: String| {
-        overrides.insert(key.into(), Value::String(value));
-    };
-    set("text", hex(fg));
-    set("inverseText", hex(bg));
-    set("inactive", hex(muted_fg));
-    set("inactiveShimmer", hex(fg));
-    set("subtle", hex(border));
-    set("promptBorder", hex(muted_fg));
-    set("promptBorderShimmer", hex(fg));
-    set("permission", blue.clone());
-    set("permissionShimmer", blue.clone());
-    set("suggestion", blue.clone());
-    set("remember", blue.clone());
-    set("ide", blue.clone());
-    set("briefLabelYou", blue.clone());
-    set("rate_limit_fill", blue.clone());
-    set("rate_limit_empty", hex(border));
-    set("claudeBlue_FOR_SYSTEM_SPINNER", blue.clone());
-    set("claudeBlueShimmer_FOR_SYSTEM_SPINNER", blue);
-    set("autoAccept", magenta.clone());
-    set("autoAcceptShimmer", magenta.clone());
-    set("skill", magenta.clone());
-    set("merged", magenta.clone());
-    set("effortUltra", magenta.clone());
-    set("bashBorder", magenta);
-    set("planMode", cyan.clone());
-    set("background", cyan);
-    set("success", success);
-    set("error", danger);
-    set("warning", warning.clone());
-    set("warningShimmer", warning);
-    set("diffAdded", hex(added));
-    set("diffRemoved", hex(removed));
-    set("diffAddedDimmed", hex(blend(bg, c.success, 0.06)));
-    set("diffRemovedDimmed", hex(blend(bg, c.danger, 0.06)));
-    set("diffAddedWord", hex(blend(added, c.success, 0.3)));
-    set("diffRemovedWord", hex(blend(removed, c.danger, 0.3)));
-    set("userMessageBackground", hex(muted_bg));
-    set(
-        "userMessageBackgroundHover",
-        hex(blend(bg, c.list_hover, 1.)),
-    );
-    set("composerSidebarBackground", hex(muted_bg));
-    set("bashMessageBackgroundColor", hex(muted_bg));
-    set("memoryBackgroundColor", hex(muted_bg));
-    set("selectionBg", hex(blend(bg, c.selection, 1.)));
-    let mode = if dark { "dark" } else { "light" };
+    for &(key, slot) in SLOT_KEYS {
+        overrides.insert(key.into(), format!("ansi256({})", slot.index()).into());
+    }
+    for &(key, light, dark_color) in ORANGE_KEYS {
+        overrides.insert(key.into(), if dark { dark_color } else { light }.into());
+    }
     json!({
         "name": format!("SuperGIT {}", if dark { "Dark" } else { "Light" }),
-        "base": mode,
+        "base": if dark { "dark-ansi" } else { "light-ansi" },
         "overrides": overrides,
     })
 }
 
-/// Where the plugin and the per-launch settings live.
+/// Where the plugin lives.
 fn plugin_dir() -> Option<PathBuf> {
-    Some(crate::settings::support_dir()?.join("claude-terminal"))
+    Some(crate::settings::support_dir()?.join("claude-terminal/plugin"))
 }
 
-/// Write (or refresh) the theme plugin and the settings file that selects
-/// the theme for the current appearance. Returns the arguments to add to
-/// `claude`; empty when the files cannot be written (Claude then uses the
-/// user's own theme).
-pub fn claude_args(cx: &App) -> Vec<String> {
-    match write_claude_theme(cx) {
-        Ok((plugin, settings)) => vec![
+/// Write (or refresh) the theme plugin; return the arguments that make
+/// `claude` use its theme for `dark` (the appearance it starts in), and
+/// the palette its terminal needs then. Without the plugin (the files
+/// cannot be written) Claude uses the user's own theme in a standard
+/// palette.
+pub fn claude_args(dark: bool) -> (Vec<String>, Palette) {
+    let Ok(plugin) = write_plugin() else {
+        return (Vec::new(), Palette::Standard);
+    };
+    let mode = if dark { "dark" } else { "light" };
+    let settings = json!({ "theme": format!("custom:{PLUGIN}:{mode}") });
+    (
+        vec![
             "--plugin-dir".into(),
             plugin.display().to_string(),
             "--settings".into(),
-            settings.display().to_string(),
+            settings.to_string(),
         ],
-        Err(_) => Vec::new(),
-    }
+        Palette::Claude { dark },
+    )
 }
 
-/// Point running and future Claude sessions at the theme for the current
-/// appearance (Claude reads the settings file again when it changes).
-pub fn refresh_claude_theme(cx: &App) {
-    let _ = write_claude_theme(cx);
-}
-
-fn write_claude_theme(cx: &App) -> anyhow::Result<(PathBuf, PathBuf)> {
-    let dir = plugin_dir().ok_or_else(|| anyhow::anyhow!("no support directory"))?;
-    let plugin = dir.join("plugin");
+fn write_plugin() -> anyhow::Result<PathBuf> {
+    let plugin = plugin_dir().ok_or_else(|| anyhow::anyhow!("no support directory"))?;
     std::fs::create_dir_all(plugin.join(".claude-plugin"))?;
     std::fs::create_dir_all(plugin.join("themes"))?;
     write_if_changed(
@@ -224,29 +343,9 @@ fn write_claude_theme(cx: &App) -> anyhow::Result<(PathBuf, PathBuf)> {
             "license": "MIT",
         }),
     )?;
-    let theme = cx.theme();
-    let dark = theme.is_dark();
-    // The current appearance from the live theme, the other from defaults.
-    let (light_colors, dark_colors) = if dark {
-        (ThemeColor::light(), std::sync::Arc::new(theme.colors))
-    } else {
-        (std::sync::Arc::new(theme.colors), ThemeColor::dark())
-    };
-    write_if_changed(
-        &plugin.join("themes/light.json"),
-        &claude_theme(&light_colors, false),
-    )?;
-    write_if_changed(
-        &plugin.join("themes/dark.json"),
-        &claude_theme(&dark_colors, true),
-    )?;
-    let settings = dir.join("settings.json");
-    let mode = if dark { "dark" } else { "light" };
-    write_if_changed(
-        &settings,
-        &json!({ "theme": format!("custom:{PLUGIN}:{mode}") }),
-    )?;
-    Ok((plugin, settings))
+    write_if_changed(&plugin.join("themes/light.json"), &claude_theme(false))?;
+    write_if_changed(&plugin.join("themes/dark.json"), &claude_theme(true))?;
+    Ok(plugin)
 }
 
 fn write_if_changed(path: &std::path::Path, value: &Value) -> anyhow::Result<()> {
@@ -259,31 +358,86 @@ fn write_if_changed(path: &std::path::Path, value: &Value) -> anyhow::Result<()>
 
 #[cfg(test)]
 mod tests {
-    use super::{Rgb, ThemeColor, claude_theme, colors_for};
+    use super::{FIRST_SLOT, Palette, Rgb, Slot, ThemeColor, claude_theme, colors_for};
+
+    fn luma(c: Rgb) -> u32 {
+        u32::from(c.r) + u32::from(c.g) + u32::from(c.b)
+    }
 
     #[test]
-    fn claude_themes_use_only_known_keys_and_valid_colors() {
-        for (colors, dark) in [(ThemeColor::light(), false), (ThemeColor::dark(), true)] {
-            let theme = claude_theme(&colors, dark);
-            assert_eq!(theme["base"], if dark { "dark" } else { "light" });
+    fn claude_themes_use_only_known_keys_and_palette_slots() {
+        for dark in [false, true] {
+            let theme = claude_theme(dark);
+            assert_eq!(theme["base"], if dark { "dark-ansi" } else { "light-ansi" });
             for (key, value) in theme["overrides"].as_object().unwrap() {
                 assert!(KNOWN_KEYS.contains(&key.as_str()), "unknown key {key}");
                 let v = value.as_str().unwrap();
-                assert!(v.len() == 7 && v.starts_with('#'), "{key}: {v}");
+                let slot = v
+                    .strip_prefix("ansi256(")
+                    .and_then(|v| v.strip_suffix(')'))
+                    .map(|n| n.parse::<u8>().unwrap());
+                match slot {
+                    Some(n) => assert!(
+                        Slot::ALL.iter().any(|slot| slot.index() == n),
+                        "{key}: {v} is no slot"
+                    ),
+                    None => assert!(v.len() == 7 && v.starts_with('#'), "{key}: {v}"),
+                }
             }
         }
     }
 
     #[test]
+    fn slots_are_distinct_and_past_the_ansi_colors() {
+        let indices: Vec<u8> = Slot::ALL.iter().map(|slot| slot.index()).collect();
+        assert_eq!(indices.first(), Some(&FIRST_SLOT));
+        assert!(indices.windows(2).all(|pair| pair[1] == pair[0] + 1));
+        assert!(*indices.last().unwrap() < 232, "the grayscale ramp stays");
+        // Only Claude's terminals reserve them.
+        let colors = ThemeColor::dark();
+        assert!(
+            colors_for(&colors, true, Palette::Standard)
+                .palette
+                .is_empty()
+        );
+        let claude = colors_for(&colors, true, Palette::Claude { dark: true });
+        assert_eq!(claude.palette.len(), Slot::ALL.len());
+    }
+
+    #[test]
+    fn slots_follow_the_app_theme() {
+        let (light, dark) = (ThemeColor::light(), ThemeColor::dark());
+        for slot in [Slot::Text, Slot::Background, Slot::Added, Slot::Removed] {
+            assert_ne!(slot.color(&light), slot.color(&dark), "{slot:?}");
+        }
+        // Changed lines are tinted backgrounds, darker in the dark theme.
+        assert!(luma(Slot::Added.color(&dark)) < luma(Slot::Added.color(&light)));
+    }
+
+    #[test]
     fn terminal_neutrals_keep_their_roles() {
         for (colors, dark) in [(ThemeColor::light(), false), (ThemeColor::dark(), true)] {
-            let c = colors_for(&colors, dark);
-            let luma = |c: Rgb| u32::from(c.r) + u32::from(c.g) + u32::from(c.b);
+            let c = colors_for(&colors, dark, Palette::Standard);
             // Black darker than white, in both appearances.
             assert!(luma(c.ansi[0]) < luma(c.ansi[7]));
             assert!(luma(c.ansi[8]) < luma(c.ansi[15]) || !dark);
             assert_eq!(c.dark, dark);
         }
+    }
+
+    #[test]
+    fn claude_keeps_the_neutrals_of_the_appearance_it_started_in() {
+        // Started dark, now light: white (its diffs' code) is dark text.
+        let light = ThemeColor::light();
+        let c = colors_for(&light, false, Palette::Claude { dark: true });
+        assert!(luma(c.ansi[7]) < luma(c.background));
+        assert_eq!(c.ansi[15], c.foreground);
+        assert!(!c.dark);
+        // Started light, now dark: black (its text) is light.
+        let dark = ThemeColor::dark();
+        let c = colors_for(&dark, true, Palette::Claude { dark: false });
+        assert_eq!(c.ansi[0], c.foreground);
+        assert!(luma(c.ansi[7]) < luma(c.foreground));
     }
 
     /// Claude Code 2.1's theme keys (overrides of unknown keys are ignored).
@@ -321,6 +475,7 @@ mod tests {
         "diffRemovedDimmed",
         "diffAddedWord",
         "diffRemovedWord",
+        "clawd_body",
         "userMessageBackground",
         "userMessageBackgroundHover",
         "composerSidebarBackground",
@@ -329,7 +484,10 @@ mod tests {
         "memoryBackgroundColor",
         "rate_limit_fill",
         "rate_limit_empty",
+        "fastMode",
+        "fastModeShimmer",
         "effortUltra",
         "briefLabelYou",
+        "briefLabelClaude",
     ];
 }

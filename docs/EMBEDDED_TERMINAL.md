@@ -120,20 +120,33 @@ off").
   16 ANSI colors come from the GPUI theme. The other 240 palette entries are
   generated from them as Ghostty does. They follow appearance changes live,
   and programs that subscribed (mode 2031) are told the new scheme.
-- **Claude.** SuperGIT writes a small plugin to
+- **Claude.** Claude Code reads its theme once, at start (2.1.337 does not
+  reload `--settings`), and what it drew keeps the colors it named. So
+  SuperGIT's Claude themes name palette entries only, and the terminal
+  holds the colors. SuperGIT writes a small plugin to
   `<support dir>/claude-terminal/plugin` with two themes, `supergit:light`
-  and `supergit:dark`. Their overrides are built from the app's colors:
-  text, muted text, borders, blue/magenta/cyan accents, success/danger/
-  warning, and diff colors made the same way as the app's diff view (12%
-  tint per line, 30% per changed word). SuperGIT then launches `claude
-  --plugin-dir … --settings <support>/claude-terminal/settings.json`, and
-  that file holds `{"theme": "custom:supergit:<mode>"}`. Nothing in
-  `~/.claude` changes.
+  and `supergit:dark`, and launches `claude --plugin-dir … --settings
+  '{"theme":"custom:supergit:<mode>"}'`. Nothing in `~/.claude` changes.
+  - The base is Claude's `light-ansi` / `dark-ansi`: everything the
+    overrides leave, syntax colors in diffs included, uses the 16 ANSI
+    colors.
+  - The overrides are `ansi256(100…118)`: entries a Claude terminal
+    (`theme::Palette::Claude`) fills from the app's colors: text, muted
+    text, borders, panels, selection, blue/magenta/cyan accents,
+    success/danger/warning, and diff colors made the same way as the app's
+    diff view (12% tint per line, 30% per changed word). Claude's orange
+    stays fixed RGB.
+  - An ANSI base writes text in the neutrals that read on its background:
+    white on dark, black on light. A Claude terminal keeps the neutrals'
+    roles of the appearance its first run started in (restarts start in
+    it too), in the current colors.
+  - When the app's theme changes, the terminal changes those entries, and
+    everything Claude drew, diffs in the scrollback included, takes the
+    new colors.
 - **Limits.** Claude loads plugin themes a moment after it starts, so the
-  welcome banner is drawn in its built-in dark theme. Plain text uses the
-  terminal's default color and stays readable in both appearances. A Claude
-  that is already running keeps its theme until it restarts, unless it
-  reloads `--settings` files (not verified).
+  welcome banner is drawn in its built-in dark theme (fixed RGB). A program
+  in a Claude terminal that picks 256-color entries 100–118 itself (an
+  editor opened from Claude) gets SuperGIT's colors there.
 
 ## Font
 
