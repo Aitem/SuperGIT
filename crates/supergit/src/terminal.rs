@@ -283,6 +283,9 @@ pub struct TerminalView {
     last_output: Option<Instant>,
     last_input: Option<Instant>,
     dark: bool,
+    /// How the palette is laid out for the program (Claude's TUI keeps
+    /// the roles of the appearance it started in).
+    palette: theme::Palette,
     /// Where the grid was last laid out: the view's origin in the window and
     /// its cell geometry, for turning mouse positions into cells.
     layout: Option<(Point<Pixels>, sg_terminal::term::Surface)>,
@@ -301,14 +304,19 @@ impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
     /// A terminal that runs `spawn` once it is first laid out.
-    pub fn new(spawn: Spawn, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        spawn: Spawn,
+        palette: theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let size = Size {
             cols: 80,
             rows: 24,
             cell_width: 8,
             cell_height: 16,
         };
-        let colors = theme::terminal_colors(cx);
+        let colors = theme::terminal_colors(palette, cx);
         let error;
         let terminal = match Terminal::new(size, &colors) {
             Ok(terminal) => {
@@ -348,6 +356,7 @@ impl TerminalView {
             last_output: None,
             last_input: None,
             dark: colors.dark,
+            palette,
             layout: None,
             selecting: false,
             drag_at: (0., 0.),
@@ -503,14 +512,17 @@ impl TerminalView {
     }
 
     fn theme_changed(&mut self, cx: &mut Context<Self>) {
-        let colors = theme::terminal_colors(cx);
+        let colors = theme::terminal_colors(self.palette, cx);
         self.dark = colors.dark;
         if self.terminal.set_colors(&colors).is_ok() {
             let reply = self.terminal.take_reply();
             self.write(reply);
         }
-        theme::refresh_claude_theme(cx);
         cx.notify();
+    }
+
+    pub fn palette(&self) -> theme::Palette {
+        self.palette
     }
 
     /// Layout found room for `size`: resize the grid and the program.
@@ -837,7 +849,11 @@ impl TerminalView {
     }
 
     /// Run a program again in this terminal (after the last one exited).
-    pub fn restart(&mut self, spawn: Spawn, cx: &mut Context<Self>) {
+    pub fn restart(&mut self, spawn: Spawn, palette: theme::Palette, cx: &mut Context<Self>) {
+        if palette != self.palette {
+            self.palette = palette;
+            self.theme_changed(cx);
+        }
         self.exited = None;
         self.error = None;
         self.pty = None;

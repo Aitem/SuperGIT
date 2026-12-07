@@ -21,6 +21,7 @@ use sg_terminal::{BlockedOn, ProgramState, Spawn};
 
 use super::ChatSession;
 use crate::attention::Kind;
+use crate::terminal::theme::Palette;
 use crate::terminal::{TerminalEvent, TerminalView};
 
 /// Without status reports: output quiet this long after working = done.
@@ -156,15 +157,22 @@ impl ChatSession {
         if self.git_busy {
             return false;
         }
-        let spawn = self.terminal_spawn(cx);
+        // A restart keeps the appearance the terminal's Claude started in:
+        // what the last run drew stays legible.
+        let started_dark = self
+            .terminal
+            .as_ref()
+            .and_then(|terminal| terminal.view.as_ref())
+            .and_then(|view| view.read(cx).palette().claude_dark());
+        let (spawn, palette) = self.terminal_spawn(started_dark, cx);
         let terminal = self.terminal.get_or_insert_with(TerminalMode::default);
         terminal.status = Status::Starting;
         terminal.ready = false;
         terminal.reports_status = false;
         if let Some(view) = terminal.view.clone() {
-            view.update(cx, |view, cx| view.restart(spawn, cx));
+            view.update(cx, |view, cx| view.restart(spawn, palette, cx));
         } else {
-            let view = cx.new(|cx| TerminalView::new(spawn, window, cx));
+            let view = cx.new(|cx| TerminalView::new(spawn, palette, window, cx));
             terminal._subscription = Some(cx.subscribe(&view, Self::on_terminal_event));
             terminal.view = Some(view);
         }
@@ -175,11 +183,13 @@ impl ChatSession {
 
     /// What to run: a new session with an id we choose (so it can be
     /// resumed and recognized), the existing one, or a fork's copy of its
-    /// original.
-    fn terminal_spawn(&mut self, cx: &App) -> Spawn {
+    /// original; and the palette its terminal needs. Claude gets
+    /// SuperGIT's theme for `started_dark`, else for the app's appearance.
+    fn terminal_spawn(&mut self, started_dark: Option<bool>, cx: &App) -> (Spawn, Palette) {
         let resume = self.convo.session_id.clone().filter(|_| self.has_history());
         let fork = self.fork_from.take().filter(|_| resume.is_none());
         let initial_prompt = crate::initial_prompt::for_worktree(&self.worktree, cx);
+        let mut palette = Palette::Standard;
         let (program, args) = match self.provider() {
             Provider::Claude => {
                 let mut args: Vec<String> = match (resume, fork) {
@@ -207,7 +217,10 @@ impl ChatSession {
                 if let Some(prompt) = initial_prompt {
                     args.extend(["--append-system-prompt".into(), prompt]);
                 }
-                args.extend(crate::terminal::theme::claude_args(cx));
+                let dark = started_dark.unwrap_or_else(|| cx.theme().is_dark());
+                let (theme, theme_palette) = crate::terminal::theme::claude_args(dark);
+                args.extend(theme);
+                palette = theme_palette;
                 ("claude".into(), args)
             }
             Provider::Codex => {
@@ -236,11 +249,12 @@ impl ChatSession {
                 (program, args)
             }
         };
-        crate::terminal::spawn_in(
+        let spawn = crate::terminal::spawn_in(
             program,
             args.into_iter().map(OsString::from).collect(),
             &self.cwd,
-        )
+        );
+        (spawn, palette)
     }
 
     /// The session has a transcript to resume from (`--resume` fails
@@ -403,8 +417,18 @@ impl ChatSession {
         if let Ok(debug) = std::env::var("SUPERGIT_DEBUG_TERMINAL")
             && let Some(view) = terminal.view.clone()
         {
-            // `select`: drag a selection; `menu`: and right-click it.
-            view.update(cx, |view, cx| view.debug_select(cx));
+            // `appearance`: the other appearance once the TUI has drawn
+            // (a resumed session its history).
+            if debug == "appearance" {
+                cx.spawn(async move |_, cx| {
+                    cx.background_executor().timer(Duration::from_secs(6)).await;
+                    cx.update(crate::appearance::debug_flip);
+                })
+                .detach();
+            } else {
+                // `select`: drag a selection; `menu`: and right-click it.
+                view.update(cx, |view, cx| view.debug_select(cx));
+            }
             if debug == "menu"
                 && let Some(position) = view.read(cx).debug_menu_position()
                 && let Some(window) = cx.windows().first().copied()

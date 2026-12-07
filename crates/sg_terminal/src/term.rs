@@ -73,7 +73,8 @@ impl From<Rgb> for GhosttyRgb {
 }
 
 /// The colors programs see: defaults plus the 16 ANSI colors (the rest of
-/// the 256-color palette is generated from them, as Ghostty does).
+/// the 256-color palette is generated from them, as Ghostty does, except
+/// the entries in `palette`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Colors {
     pub background: Rgb,
@@ -82,6 +83,10 @@ pub struct Colors {
     /// Black, red, green, yellow, blue, magenta, cyan, white, then the
     /// bright variants.
     pub ansi: [Rgb; 16],
+    /// Entries of the 256-color palette past the 16 that the host sets
+    /// itself. Cells keep the index, so text drawn in one takes its new
+    /// color when the host changes it, scrollback included.
+    pub palette: Vec<(u8, Rgb)>,
     /// Answered to "dark or light?" queries (`CSI ? 996 n`).
     pub dark: bool,
 }
@@ -98,6 +103,7 @@ impl Default for Colors {
             foreground: Rgb::new(0xdd, 0xdd, 0xdd),
             cursor: Rgb::new(0xdd, 0xdd, 0xdd),
             ansi,
+            palette: Vec::new(),
             dark: true,
         }
     }
@@ -539,13 +545,16 @@ impl Terminal {
         for (ix, color) in colors.ansi.iter().enumerate() {
             base.0[ix] = (*color).into();
         }
-        let palette = Palette::generate(
+        let mut palette = Palette::generate(
             Some(&base),
             None,
             colors.background.into(),
             colors.foreground.into(),
             false,
         );
+        for &(ix, color) in &colors.palette {
+            palette.0[usize::from(ix)] = color.into();
+        }
         self.vt
             .set_default_bg_color(Some(colors.background.into()))?
             .set_default_fg_color(Some(colors.foreground.into()))?
