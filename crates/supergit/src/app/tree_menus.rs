@@ -1,6 +1,6 @@
 //! Right-click menus of the sidebar tree, one per kind of row: a repository
-//! (its row is also its main checkout's), a linked worktree, a
-//! conversation. What comparable tools offer there, fitted to SuperGIT:
+//! (its row is also its main checkout's), a linked worktree, a group of
+//! worktrees, a conversation. What comparable tools offer there, fitted to SuperGIT:
 //! start something new first, then open and copy, then the lasting changes,
 //! the destructive one last. Rows of a project that is not open get only
 //! what needs no open project (open, reveal, copy).
@@ -19,6 +19,31 @@ pub(super) struct WorktreeTarget {
     pub kept: bool,
     /// Rebase's label and whether it can run now (`rebase_menu_item`).
     pub rebase: Option<(String, bool)>,
+    /// Move to Group's choices; `None` for a completed worktree, which
+    /// shows under Completed whatever its group.
+    pub groups: Option<GroupChoice>,
+}
+
+/// Move to Group in a worktree's menu: the project's groups and the one
+/// the worktree is in.
+pub(super) struct GroupChoice {
+    pub root: PathBuf,
+    pub current: Option<u64>,
+    pub groups: Vec<(u64, String)>,
+}
+
+impl GroupChoice {
+    pub(super) fn of(view: &RepositoryView, root: &Path, path: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            current: view.group_of(path),
+            groups: view
+                .groups
+                .iter()
+                .map(|group| (group.id, group.name.clone()))
+                .collect(),
+        }
+    }
 }
 
 /// A conversation row the menu acts on.
@@ -132,6 +157,48 @@ fn new_conversation_items(
     menu
 }
 
+/// "Move to Group ▸": the project's groups (the worktree's own checked),
+/// a new group holding it, and out of its group.
+fn move_to_group_menu(
+    menu: PopupMenu,
+    owner: &WeakEntity<SuperGitApp>,
+    path: &Path,
+    choice: &GroupChoice,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let owner = owner.clone();
+    let path = path.to_path_buf();
+    let GroupChoice {
+        root,
+        current,
+        groups,
+    } = choice;
+    let (root, current, groups) = (root.clone(), *current, groups.clone());
+    menu.submenu("Move to Group", window, cx, move |mut menu, _, _| {
+        for (id, name) in &groups {
+            let (id, root, path) = (*id, root.clone(), path.clone());
+            menu = menu.item(
+                item(&owner, name.clone(), move |this, _, cx| {
+                    this.move_worktree_to_group(&root, &path, Some(id), cx)
+                })
+                .checked(current == Some(id)),
+            );
+        }
+        let (new_root, new_path) = (root.clone(), path.clone());
+        let (out_root, out_path) = (root.clone(), path.clone());
+        menu.separator()
+            .item(item(&owner, "New Group", move |this, window, cx| {
+                this.new_group(new_root.clone(), Some(new_path.clone()), window, cx)
+            }))
+            .when(current.is_some(), |menu| {
+                menu.item(item(&owner, "Remove from Group", move |this, _, cx| {
+                    this.move_worktree_to_group(&out_root, &out_path, None, cx)
+                }))
+            })
+    })
+}
+
 impl SuperGitApp {
     /// A repository's row, which stands for its main checkout too; a
     /// folder project's (`folder`), which has no worktrees to add.
@@ -150,12 +217,18 @@ impl SuperGitApp {
         row.context_menu(move |menu, _, _| {
             let checkout = main.clone().unwrap_or_else(|| root.clone());
             let new_root = root.clone();
+            let group_root = root.clone();
             let remove_root = root.clone();
             let menu = if folder {
                 menu
             } else {
                 menu.item(item(&owner, "New Worktree…", move |this, window, cx| {
                     this.open_new_worktree(new_root.clone(), window, cx)
+                }))
+                // At once: the group's name becomes a field, which takes
+                // the focus the menu would give back.
+                .item(item(&owner, "New Group", move |this, window, cx| {
+                    this.new_group(group_root.clone(), None, window, cx)
                 }))
             };
             let menu = match &main {
@@ -190,14 +263,14 @@ impl SuperGitApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let owner = cx.entity().downgrade();
-        row.context_menu(move |menu, _, _| {
+        row.context_menu(move |menu, window, cx| {
             let WorktreeTarget {
                 path,
                 branch,
                 active,
                 kept,
                 rebase,
-                ..
+                groups,
             } = &target;
             let mut menu = menu;
             if *active {
@@ -226,26 +299,72 @@ impl SuperGitApp {
                     "Copy Branch Name",
                     branch.clone(),
                     "Copied the branch name",
-                ));
+                ))
+                .separator();
+            let menu = match groups {
+                Some(choice) => move_to_group_menu(menu, &owner, path, choice, window, cx),
+                None => menu,
+            };
             if !*active {
                 return menu;
             }
             let (keep_path, delete_path) = (path.clone(), path.clone());
-            menu.separator()
-                .item(
-                    item(&owner, "Keep Active", move |this, _, cx| {
-                        this.toggle_keep_path(keep_path.clone(), cx)
-                    })
-                    .checked(*kept),
-                )
-                // The cleanup preview says what goes and what would be lost.
-                .item(danger_item(
-                    &owner,
-                    "Delete Worktree…",
-                    move |this, window, cx| {
-                        this.open_cleanup_preview(vec![delete_path.clone()], window, cx)
-                    },
-                ))
+            menu.item(
+                item(&owner, "Keep Active", move |this, _, cx| {
+                    this.toggle_keep_path(keep_path.clone(), cx)
+                })
+                .checked(*kept),
+            )
+            // The cleanup preview says what goes and what would be lost.
+            .item(danger_item(
+                &owner,
+                "Delete Worktree…",
+                move |this, window, cx| {
+                    this.open_cleanup_preview(vec![delete_path.clone()], window, cx)
+                },
+            ))
+        })
+        .into_any_element()
+    }
+
+    /// A group's header: rename it, move it, delete it (its worktrees stay,
+    /// in no group).
+    pub(super) fn group_menu(
+        &self,
+        row: Stateful<Div>,
+        root: &Path,
+        id: u64,
+        first: bool,
+        last: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let owner = cx.entity().downgrade();
+        let root = root.to_path_buf();
+        row.context_menu(move |menu, _, _| {
+            let (rename, up, down, delete) =
+                (root.clone(), root.clone(), root.clone(), root.clone());
+            // At once, as a conversation's Rename… (the field takes the
+            // focus).
+            menu.item(item(&owner, "Rename…", move |this, window, cx| {
+                this.start_group_rename(rename.clone(), id, window, cx)
+            }))
+            .separator()
+            .item(
+                item(&owner, "Move Up", move |this, _, cx| {
+                    this.step_group(&up, id, -1, cx)
+                })
+                .disabled(first),
+            )
+            .item(
+                item(&owner, "Move Down", move |this, _, cx| {
+                    this.step_group(&down, id, 1, cx)
+                })
+                .disabled(last),
+            )
+            .separator()
+            .item(item(&owner, "Delete Group", move |this, _, cx| {
+                this.delete_group(&delete, id, cx)
+            }))
         })
         .into_any_element()
     }

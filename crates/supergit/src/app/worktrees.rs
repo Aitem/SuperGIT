@@ -428,7 +428,7 @@ impl SuperGitApp {
                     match result {
                         Ok(outcome)=>{
                             removed.insert(plan.path.clone());
-                            view.worktrees.remove(&plan.path);view.conversations.remove(&plan.path);view.active_conversations.remove(&plan.path);
+                            view.worktrees.remove(&plan.path);view.conversations.remove(&plan.path);view.active_conversations.remove(&plan.path);view.move_to_group(&plan.path,None);
                             view.pending_branch_cleanup.retain(|pending| pending.deletion.branch != plan.branch);
                             let folder=md_code(&plan.path.display().to_string());
                             let branch=md_code(&plan.branch);
@@ -886,13 +886,7 @@ impl SuperGitApp {
         collapsed: bool,
         cx: &mut Context<Self>,
     ) {
-        self.persisted
-            .repositories
-            .entry(root)
-            .or_default()
-            .completed_collapsed = collapsed;
-        self.queue_persist(cx);
-        cx.notify();
+        self.change_view(&root, cx, |view| view.completed_collapsed = collapsed);
     }
 
     pub(super) fn toggle_keep_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {

@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+mod groups;
+pub use groups::WorktreeGroup;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WindowRect {
     pub x: f32,
@@ -152,6 +155,10 @@ pub struct RepositoryView {
     /// What the review panel shows, or shows again when it opens.
     #[serde(deserialize_with = "review_tab_or_history")]
     pub review_tab: ReviewTab,
+    /// The sidebar's groups of this project's worktrees, in the tree's
+    /// order (`groups.rs`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<WorktreeGroup>,
 }
 
 /// A panel this version does not know (an older or newer one's) reads as
@@ -212,6 +219,7 @@ impl Default for RepositoryView {
             history_scope: Default::default(),
             review_open: false,
             review_tab: ReviewTab::History,
+            groups: Vec::new(),
         }
     }
 }
@@ -224,6 +232,7 @@ impl RepositoryView {
         self.files_width = finite(self.files_width, 240.).clamp(140., 600.);
         self.commit_files_width = finite(self.commit_files_width, 240.).clamp(140., 600.);
         self.terminal_height = finite(self.terminal_height, 280.).clamp(100., 2000.);
+        self.sanitize_groups();
     }
 }
 

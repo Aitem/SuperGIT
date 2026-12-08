@@ -441,7 +441,8 @@ presses that button three seconds later (the results dialog);
 `SUPERGIT_DEBUG_COMMIT=<sha prefix>` (screenshot builds) selects that History
 commit two seconds after startup, like a click;
 `SUPERGIT_DEBUG_DRAG=x1,y1,x2,y2` (screenshot builds) drags the mouse between
-two window points (= PNG pixels) five seconds after startup, drawing a frame
+two window points (PNG pixels ÷ the display's scale: half on Retina)
+five seconds after startup, drawing a frame
 per step, and prints what `cmd-c` would copy (text selection checks; equal
 points make a click);
 `SUPERGIT_DEBUG_SCROLL=x,y,dy[,count]` (screenshot builds) turns the wheel
@@ -630,6 +631,19 @@ never commit, push or create worktrees there without asking.
   linked worktrees' status dots under its first letter, then each
   worktree's type icon (a branch, a house for `main`/`master`) with its
   conversations' marks under it.
+- **Worktree groups** (`app/sidebar/groups.rs`, `workspace/groups.rs`):
+  the user's groups of a project's worktrees ("Review pending"), saved
+  per repository (`RepositoryView::groups`: id, name, folded, worktree
+  paths; one group per worktree at most). The tree draws the worktrees in
+  no group under the project's row, then each group (a header like
+  Completed's: chevron, name · count, folded the most urgent signal of
+  its worktrees), then Completed, which takes completed worktrees from
+  their groups (they come back when active again); Git's order inside
+  each. Drag a worktree row onto a group (anywhere in its section) to put
+  it there, onto the project's top section to take it out; drag a
+  group's header onto another group to reorder (`DraggedWorktree`,
+  `DraggedGroup`, drops only within one project). Changes to a project
+  that is not open are saved too (`change_view` → `views_changed`).
 - **Folder projects**: a folder in no repository (`sg_git::Repo::find`
   → `None`: no `.git` in or above it, decided from files, not Git's
   translated messages) opens as `model::Project::Folder`: `self.folder`
@@ -653,10 +667,11 @@ never commit, push or create worktrees there without asking.
   selection: the conversation picked last in the tree (`tree_agent`) while
   it is on screen, else the worktree.
 - **Tree menus** (`app/tree_menus.rs`, right click): repository = main
-  checkout (New Worktree…, new conversations, open/reveal/terminal, Copy
-  Path, Remove from Projects), worktree (new conversations, Rebase, open,
-  copy path/branch, Keep Active, Delete Worktree… → the cleanup preview),
-  conversation (Rename…, Fork, Mark as Read, copy session id / resume
+  checkout (New Worktree…, New Group, new conversations,
+  open/reveal/terminal, Copy Path, Remove from Projects), worktree (new
+  conversations, Rebase, open, copy path/branch, Move to Group ▸, Keep
+  Active, Delete Worktree… → the cleanup preview), group (Rename…, Move
+  Up / Down, Delete Group: its worktrees stay), conversation (Rename…, Fork, Mark as Read, copy session id / resume
   command, reveal transcript, Close). Rows of a project that is not open get only
   what needs no open project. Close stops the agent and drops the row; the
   transcript stays where the agent keeps it. Fork: `ChatSession::fork_seed` →
