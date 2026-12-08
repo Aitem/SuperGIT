@@ -3,10 +3,13 @@
 //! another project's come from its last snapshot, and a click on one of them
 //! opens that project at that worktree.
 
+mod groups;
+
 use super::projects::{ATTENTION_ORDER, Activity, project_name};
-use super::tree_menus::{ConversationTarget, WorktreeTarget};
+use super::tree_menus::{ConversationTarget, GroupChoice, WorktreeTarget};
 use super::*;
 use gpui_kit::component::menu::DropdownMenu as _;
+use groups::{DraggedWorktree, GroupHeader};
 
 /// A project's row: its padding, Git's mark (`small`) and the gap, then its
 /// name. The tree under it starts where the name does.
@@ -35,15 +38,30 @@ const AGENT_MARK: f32 = 12.;
 /// project's name, as linked worktrees' type icons are.
 const MAIN_AGENT_INDENT: f32 = NAME_START;
 
-/// Where a worktree's conversations start: their marks under its type
-/// icon (past its indent, the signal cell and the gap).
-fn worktree_agent_indent(completed: bool) -> f32 {
-    let row = if completed {
-        WORKTREE_INDENT + SIGNAL_CELL
-    } else {
-        WORKTREE_INDENT
-    };
-    row + SIGNAL_CELL + 4. + (TYPE_ICON - AGENT_MARK) / 2.
+/// Where a worktree's row stands in its project's tree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// In no group: right under the project's row.
+    Loose,
+    /// In a group (its id): a step deeper, under the group's header.
+    Grouped(u64),
+    /// Under Completed: a step deeper, its name muted.
+    Completed,
+}
+
+impl Place {
+    fn row_indent(self) -> f32 {
+        match self {
+            Place::Loose => WORKTREE_INDENT,
+            Place::Grouped(_) | Place::Completed => WORKTREE_INDENT + SIGNAL_CELL,
+        }
+    }
+
+    /// Where its conversations start: their marks under its type icon
+    /// (past its indent, the signal cell and the gap).
+    fn agent_indent(self) -> f32 {
+        self.row_indent() + SIGNAL_CELL + 4. + (TYPE_ICON - AGENT_MARK) / 2.
+    }
 }
 
 /// The main checkout's changed files and commits ahead and behind, on its
@@ -507,28 +525,37 @@ impl SuperGitApp {
             }
             _ => Vec::new(),
         };
-        let children = if folded {
-            None
+        let Branches { loose, sections } = if folded {
+            Branches::default()
         } else if active {
-            Some(self.render_active_worktrees(root, theme, cx))
+            self.render_active_worktrees(root, theme, cx)
         } else if let Some((scope, worktrees)) = snapshot {
-            Some(self.render_worktree_group(root, scope, worktrees, theme, cx))
+            self.render_worktree_group(root, scope, worktrees, theme, cx)
         } else {
             let (text, color) = match self.project_load_error(root) {
                 Some(error) => (error.to_string(), theme.danger),
                 None => ("Loading…".to_string(), theme.muted_foreground),
             };
-            Some(note(text, color))
+            Branches {
+                loose: vec![note(text, color)],
+                sections: Vec::new(),
+            }
         };
+        // Its row down to the worktrees in no group: a worktree dropped
+        // there leaves its group.
+        let top = v_flex()
+            .id("project-top")
+            .child(row)
+            .children(main_agents)
+            .children(loose);
         // Element ids repeat across projects; the node keeps them apart.
         v_flex()
             .id(("project-node", ix))
             .when(ix > 0, |node| {
                 node.border_t_1().border_color(theme.sidebar_border)
             })
-            .child(row)
-            .children(main_agents)
-            .children(children)
+            .child(self.ungroup_drop_target(top, root, cx))
+            .children(sections)
             .into_any_element()
     }
 
@@ -537,26 +564,25 @@ impl SuperGitApp {
         root: &Path,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Branches {
         if let Some(error) = &self.load_error {
-            return v_flex()
-                .child(note(error.clone(), theme.danger))
-                .child(self.render_worktree_group(
-                    root,
-                    self.active_scope(),
-                    &self.worktrees,
-                    theme,
-                    cx,
-                ))
-                .into_any_element();
+            let mut branches =
+                self.render_worktree_group(root, self.active_scope(), &self.worktrees, theme, cx);
+            branches.loose.insert(0, note(error.clone(), theme.danger));
+            return branches;
         }
         if self.worktrees.is_empty() {
-            return note("Loading…".into(), theme.muted_foreground);
+            return Branches {
+                loose: vec![note("Loading…".into(), theme.muted_foreground)],
+                sections: Vec::new(),
+            };
         }
         self.render_worktree_group(root, self.active_scope(), &self.worktrees, theme, cx)
     }
 
-    /// A project's worktrees, the completed ones in a foldable group last.
+    /// A project's worktrees: those in no group, then each group (folded
+    /// ones show only their header), then the completed ones in a foldable
+    /// group last, whatever group they are in.
     fn render_worktree_group(
         &self,
         root: &Path,
@@ -564,114 +590,135 @@ impl SuperGitApp {
         worktrees: &[WorktreeInfo],
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Branches {
         let collapsed = scope.view.completed_collapsed;
+        let groups = &scope.view.groups;
         let mut open = Vec::new();
+        // Per group: its rows, how many worktrees, their signals.
+        let mut grouped: Vec<(Vec<AnyElement>, usize, Vec<Signal>)> =
+            groups.iter().map(|_| Default::default()).collect();
         let mut completed = Vec::new();
         let mut completed_paths = Vec::new();
         for (ix, info) in worktrees.iter().enumerate() {
             if info.wt.is_main {
                 continue;
             }
-            if self.completed_in(scope, info, cx) {
+            let group = scope.view.group_of(info.path()).and_then(|id| {
+                groups
+                    .iter()
+                    .position(|group| group.id == id)
+                    .map(|gix| (gix, id))
+            });
+            let (place, rows) = if self.completed_in(scope, info, cx) {
                 completed_paths.push(info.wt.path.clone());
-                if !collapsed {
-                    completed
-                        .push(self.render_worktree_row(ix, info, true, scope, root, theme, cx));
-                    completed.extend(self.render_agent_rows(
-                        info,
-                        worktree_agent_indent(true),
-                        scope,
-                        root,
-                        theme,
-                        cx,
-                    ));
+                if collapsed {
+                    continue;
                 }
+                (Place::Completed, &mut completed)
+            } else if let Some((gix, id)) = group {
+                let (rows, count, signals) = &mut grouped[gix];
+                *count += 1;
+                if groups[gix].folded {
+                    signals.extend(self.worktree_signal(scope, info, cx));
+                    continue;
+                }
+                (Place::Grouped(id), rows)
             } else {
-                open.push(self.render_worktree_row(ix, info, false, scope, root, theme, cx));
-                open.extend(self.render_agent_rows(
-                    info,
-                    worktree_agent_indent(false),
-                    scope,
-                    root,
-                    theme,
-                    cx,
-                ));
-            }
+                (Place::Loose, &mut open)
+            };
+            rows.push(self.render_worktree_row(ix, info, place, scope, root, theme, cx));
+            rows.extend(self.render_agent_rows(info, place.agent_indent(), scope, root, theme, cx));
         }
-        let completed_count = completed_paths.len();
-        let fold_root = root.to_path_buf();
-        v_flex()
-            .children(open)
-            .when(completed_count > 0, |list| {
-                list.child(
-                    h_flex()
-                        .id("completed-group")
-                        .h(px(WORKTREE_ROW))
-                        .flex_none()
-                        .pl(px(WORKTREE_INDENT))
-                        .pr(px(ROW_END))
-                        .gap_1()
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .hover(|el| el.bg(theme.list_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_completed_collapsed_in(fold_root.clone(), !collapsed, cx)
-                        }))
-                        .child(
-                            // In the signals' place: the label starts level
-                            // with the worktrees' names.
-                            div()
-                                .flex_none()
-                                .w(px(SIGNAL_CELL))
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    Icon::new(if collapsed {
-                                        IconName::ChevronRight
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .small()
-                                    .text_color(theme.muted_foreground),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(format!("Completed · {completed_count}")),
-                        )
-                        .when(scope.active, |header| {
-                            header.child(
-                                Button::new("preview-completed-cleanup")
-                                    .label("Clean up")
-                                    .tooltip(
-                                        "Preview removing these worktrees and their local branches",
-                                    )
-                                    .xsmall()
-                                    .outline()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_cleanup_preview(
-                                            completed_paths.clone(),
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                        }),
-                )
-                .children(completed)
+        let last = groups.len().saturating_sub(1);
+        let mut sections: Vec<AnyElement> = groups
+            .iter()
+            .zip(grouped)
+            .enumerate()
+            .map(|(gix, (group, (rows, count, signals)))| {
+                let header = GroupHeader {
+                    root,
+                    ix: gix,
+                    group,
+                    count,
+                    signal: signals.into_iter().min_by_key(Signal::urgency),
+                    first: gix == 0,
+                    last: gix == last,
+                };
+                self.render_group_section(header, rows, theme, cx)
             })
-            .into_any_element()
+            .collect();
+        let completed_count = completed_paths.len();
+        if completed_count > 0 {
+            let fold_root = root.to_path_buf();
+            let header = h_flex()
+                .id("completed-group")
+                .h(px(WORKTREE_ROW))
+                .flex_none()
+                .pl(px(WORKTREE_INDENT))
+                .pr(px(ROW_END))
+                .gap_1()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .hover(|el| el.bg(theme.list_hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_completed_collapsed_in(fold_root.clone(), !collapsed, cx)
+                }))
+                .child(
+                    // In the signals' place: the label starts level with the
+                    // worktrees' names.
+                    div()
+                        .flex_none()
+                        .w(px(SIGNAL_CELL))
+                        .flex()
+                        .justify_center()
+                        .child(
+                            Icon::new(if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .small()
+                            .text_color(theme.muted_foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(format!("Completed · {completed_count}")),
+                )
+                .when(scope.active, |header| {
+                    header.child(
+                        Button::new("preview-completed-cleanup")
+                            .label("Clean up")
+                            .tooltip("Preview removing these worktrees and their local branches")
+                            .xsmall()
+                            .outline()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_cleanup_preview(completed_paths.clone(), window, cx)
+                            })),
+                    )
+                });
+            sections.push(
+                v_flex()
+                    .child(header)
+                    .children(completed)
+                    .into_any_element(),
+            );
+        }
+        Branches {
+            loose: open,
+            sections,
+        }
     }
 
     /// One line per worktree: agent status, name, then what differs (tags,
     /// changed files, commits ahead/behind, its pull request). A second line
-    /// only for a running operation or an error. `completed`: a row of the
-    /// Completed group, a step deeper than the group's label and its name
-    /// muted (the selected one keeps its color).
+    /// only for a running operation or an error. In a group or under
+    /// Completed it sits a step deeper than their headers; a completed one's
+    /// name is muted (the selected one keeps its color). Rows not completed
+    /// can be dragged into a group or out of one.
     #[expect(
         clippy::too_many_arguments,
         reason = "a row of the tree: its place, its worktree and the project around it"
@@ -680,7 +727,7 @@ impl SuperGitApp {
         &self,
         ix: usize,
         info: &WorktreeInfo,
-        completed: bool,
+        place: Place,
         scope: Scope<'_>,
         root: &Path,
         theme: &gpui_kit::component::Theme,
@@ -755,7 +802,7 @@ impl SuperGitApp {
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .when(completed && !selected, |el| {
+                    .when(place == Place::Completed && !selected, |el| {
                         el.text_color(theme.muted_foreground)
                     })
                     .tooltip(move |window, cx| Tooltip::new(full_name.clone()).build(window, cx))
@@ -796,15 +843,20 @@ impl SuperGitApp {
         }
 
         let open_root = root.to_path_buf();
+        let drag = (place != Place::Completed).then(|| DraggedWorktree {
+            root: root.to_path_buf(),
+            path: info.wt.path.clone(),
+            group: match place {
+                Place::Grouped(id) => Some(id),
+                Place::Loose | Place::Completed => None,
+            },
+            name: info.wt.display_name().into(),
+        });
         let row = v_flex()
             .id(("worktree", ix))
             .min_h(px(WORKTREE_ROW))
             .justify_center()
-            .pl(px(if completed {
-                WORKTREE_INDENT + SIGNAL_CELL
-            } else {
-                WORKTREE_INDENT
-            }))
+            .pl(px(place.row_indent()))
             .pr(px(ROW_END))
             .py_1()
             .cursor_pointer()
@@ -825,6 +877,9 @@ impl SuperGitApp {
                     this.open_worktree_in(open_root.clone(), path.clone(), cx);
                 }
             }))
+            .when_some(drag, |row, drag| {
+                row.on_drag(drag, |drag, _, _, cx| groups::drag_chip(drag, cx))
+            })
             .child(title)
             .when(!notes.is_empty(), |el| {
                 el.child(
@@ -845,6 +900,8 @@ impl SuperGitApp {
                 .active
                 .then(|| self.rebase_menu_item(info, cx))
                 .flatten(),
+            groups: (place != Place::Completed)
+                .then(|| GroupChoice::of(scope.view, root, info.path())),
         };
         self.worktree_menu(row, target, cx)
     }
@@ -1383,7 +1440,8 @@ impl SuperGitApp {
     }
 
     /// The active project's worktrees in the rail: their initials, smaller
-    /// than a project's, in their signal's color (the name beside on hover);
+    /// than a project's, in their signal's color (the name beside on hover),
+    /// in the tree's order: those in no group, those of unfolded groups,
     /// completed ones while their group is open.
     fn render_rail_worktrees(
         &self,
@@ -1391,13 +1449,32 @@ impl SuperGitApp {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let scope = self.active_scope();
-        self.worktrees
+        let groups = &scope.view.groups;
+        // Where a worktree stands in the tree; `None`: hidden by a fold.
+        let rank = |info: &WorktreeInfo| {
+            if self.completed_in(scope, info, cx) {
+                return (!scope.view.completed_collapsed).then_some(usize::MAX);
+            }
+            let Some(id) = scope.view.group_of(info.path()) else {
+                return Some(0);
+            };
+            match groups.iter().position(|group| group.id == id) {
+                Some(gix) if groups[gix].folded => None,
+                Some(gix) => Some(gix + 1),
+                None => Some(0),
+            }
+        };
+        let mut shown: Vec<(usize, usize, &WorktreeInfo)> = self
+            .worktrees
             .iter()
             .enumerate()
-            .filter(|(_, info)| {
-                !scope.view.completed_collapsed || !self.completed_in(scope, info, cx)
-            })
-            .map(|(ix, info)| {
+            .filter_map(|(ix, info)| Some((rank(info)?, ix, info)))
+            .collect();
+        // Stable: Git's order within each part.
+        shown.sort_by_key(|(rank, ..)| *rank);
+        shown
+            .into_iter()
+            .map(|(_, ix, info)| {
                 let selected = self.selected.as_deref() == Some(info.path());
                 let path = info.wt.path.clone();
                 let name = info.name();
@@ -1478,6 +1555,15 @@ fn note(text: String, color: Hsla) -> AnyElement {
 }
 
 /// A conversation as the tree lists it (see `agents_in`).
+/// A project's worktree rows for the tree: those in no group (they join
+/// the project's row in its drop target), then the groups' sections and
+/// Completed.
+#[derive(Default)]
+struct Branches {
+    loose: Vec<AnyElement>,
+    sections: Vec<AnyElement>,
+}
+
 struct AgentEntry {
     provider: Provider,
     title: String,

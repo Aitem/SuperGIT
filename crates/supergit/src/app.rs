@@ -67,7 +67,9 @@ use crate::model::{self, Details, History, LoadState, SharedSessionIndex, Worktr
 use crate::notifications;
 use crate::settings::DiffLayout;
 use crate::switcher::{self, Destination, Entry};
-use crate::workspace::{self, RepositoryView, ReviewPosition, ReviewTab, WindowRect};
+use crate::workspace::{
+    self, RepositoryView, ReviewPosition, ReviewTab, WindowRect, WorktreeGroup,
+};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Network requests run independently so they cannot delay local refreshes.
@@ -244,8 +246,11 @@ pub struct SuperGitApp {
     /// The conversation last picked in the tree: while it is on screen, it
     /// — not its worktree — shows selected in the tree.
     tree_agent: Option<String>,
-    /// A conversation being renamed in the tree (`tree_rename`).
+    /// A conversation or a group being renamed in the tree (`tree_rename`).
     renaming: Option<tree_rename::Rename>,
+    /// Projects whose saved view changed while they may not be open (a
+    /// group, a fold): the next save writes them with the open one.
+    views_changed: HashSet<PathBuf>,
     notified: HashMap<String, u64>,
     pending_notification: Option<notifications::Target>,
     attention_cursor: HashMap<Kind, usize>,
@@ -511,6 +516,7 @@ impl SuperGitApp {
             window_drag: false,
             tree_agent: None,
             renaming: None,
+            views_changed: HashSet::new(),
             notified: HashMap::new(),
             pending_notification: None,
             attention_cursor: HashMap::new(),
@@ -693,6 +699,26 @@ impl SuperGitApp {
             .unwrap_or_else(|| empty_view())
     }
 
+    /// Change `root`'s saved view and save it, also when that project is
+    /// not the open one.
+    fn change_view<R>(
+        &mut self,
+        root: &Path,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut RepositoryView) -> R,
+    ) -> R {
+        let view = self
+            .persisted
+            .repositories
+            .entry(root.to_path_buf())
+            .or_default();
+        let result = change(view);
+        self.views_changed.insert(root.to_path_buf());
+        self.queue_persist(cx);
+        cx.notify();
+        result
+    }
+
     fn queue_persist(&mut self, cx: &mut Context<Self>) {
         self.persist_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -746,6 +772,11 @@ impl SuperGitApp {
         // Conversations of every project, including those running in the
         // background while another project is shown.
         let mut touched: Vec<PathBuf> = current.into_iter().collect();
+        for root in self.views_changed.drain() {
+            if !touched.contains(&root) {
+                touched.push(root);
+            }
+        }
         for (path, chats) in &self.chats {
             let Some(root) = self.chat_projects.get(path) else {
                 continue;
@@ -1495,6 +1526,20 @@ impl SuperGitApp {
                 if let Some(root) = self.active_root().map(Path::to_path_buf) {
                     let places = self.worktrees.iter().map(|info| Self::place(&root, info));
                     crate::initial_prompt::Places::set_repo(&root, places, cx);
+                    // Worktrees removed outside SuperGIT leave their groups:
+                    // a new one at the same path starts in none. Only a whole
+                    // list (the main checkout in it) says what is gone.
+                    let worktrees = &self.worktrees;
+                    let exists = |path: &Path| worktrees.iter().any(|info| info.path() == path);
+                    if worktrees.iter().any(|info| info.wt.is_main)
+                        && self
+                            .persisted
+                            .repositories
+                            .get_mut(&root)
+                            .is_some_and(|view| view.retain_grouped(exists))
+                    {
+                        self.queue_persist(cx);
+                    }
                 }
             }
             Err(e) => {
