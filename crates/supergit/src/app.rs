@@ -9,7 +9,7 @@ mod drill;
 pub(crate) use drill::BACK_KEYS;
 mod edit;
 mod files;
-pub(crate) use files::ToggleFiles;
+pub(crate) use files::{CopyTableSelection, TABLE_KEY_CONTEXT, ToggleFiles};
 mod issue_worktree;
 mod issues;
 mod projects;
@@ -5677,6 +5677,7 @@ impl Render for SuperGitApp {
             .on_action(cx.listener(Self::toggle_terminal))
             .on_action(cx.listener(Self::toggle_history))
             .on_action(cx.listener(Self::toggle_files_panel))
+            .on_action(cx.listener(Self::copy_table_selection))
             .on_action(cx.listener(Self::toggle_radio_playlist))
             .on_action(cx.listener(Self::radio_play_pause))
             .on_action(cx.listener(Self::radio_next))

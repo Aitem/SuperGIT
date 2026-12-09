@@ -232,6 +232,12 @@ fn main() -> Result<()> {
             KeyBinding::new(shortcut!("j"), app::ToggleTerminal, None),
             KeyBinding::new(shortcut!("shift-h"), app::ToggleHistory, None),
             KeyBinding::new(shortcut!("shift-e"), app::ToggleFiles, None),
+            // A CSV table in the Files plugin: copy its picked cell.
+            KeyBinding::new(
+                shortcut!("c"),
+                app::CopyTableSelection,
+                Some(app::TABLE_KEY_CONTEXT),
+            ),
             KeyBinding::new(shortcut!("n"), app::NewClaudeChat, None),
             KeyBinding::new(shortcut!("p"), app::OpenSwitcher, None),
             KeyBinding::new(shortcut!(","), app::OpenSettings, None),

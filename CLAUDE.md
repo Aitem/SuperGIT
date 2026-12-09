@@ -579,7 +579,10 @@ never commit, push or create worktrees there without asking.
   bar's first button hides the tree, and the file and its bar take the
   width (`files_tree_open`, `files_width`); code read-only in gpui-kit's `Editor` (syntect
   colors via `syntax::language_name`, line numbers, `cmd-f`), Markdown
-  rendered (relative images beside the file) or as source. Listing and
+  rendered (relative images beside the file) and CSV/TSV as a table
+  (`app/files/csv.rs`: parsed where the file is read, gpui-component's
+  `DataTable`, the first row the header, numbers aligned right, `MOD-c`
+  copies the picked cell, row or column), or as source. Listing and
   file are read again each poll while the panel shows (the code keeps its
   scroll; a listing that took long waits twenty times as long, `list_took`); open folders and the shown file are saved per worktree
   (`WorktreeView::browser_dirs`, `browser_file`). Over 2 MB, binary

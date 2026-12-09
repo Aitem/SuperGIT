@@ -110,10 +110,12 @@ gpui_kit::assets::icon_assets!(
         SkipForward,
         Volume2,
         VolumeX,
-        // The Files panel: its square, wrapping lines, Markdown's source.
+        // The Files panel: its square, wrapping lines, Markdown's source,
+        // a CSV file.
         Files,
         TextWrap,
-        Code
+        Code,
+        Sheet
     ]
 );
 
@@ -223,6 +225,7 @@ mod tests {
             IconName::Files,
             IconName::TextWrap,
             IconName::Code,
+            IconName::Sheet,
             IconName::File,
             IconName::FileText,
             IconName::Eye,
