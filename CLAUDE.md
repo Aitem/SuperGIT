@@ -567,7 +567,10 @@ never commit, push or create worktrees there without asking.
   History starts on the tree alone. History loads only while it is on
   screen.
 - **Files plugin** (`app/files.rs`, `cmd-shift-e`): the worktree's files as a
-  tree (`sg_git::list_files`: tracked + untracked not ignored; folders
+  tree (`sg_git::list_files`: tracked + untracked not ignored; in a folder
+  project `sg_git::list_folder_files` walks it, hidden files included,
+  minus what its `.gitignore`/`.ignore` files and Git's global excludes
+  ignore and nested `.git` folders; folders
   closed until opened, a `uniform_list`), searchable by path; changed
   files carry their status letter, folders holding changes a dot. A file
   picked in it opens right of it under the file's bar (path, wrap,
@@ -577,7 +580,7 @@ never commit, push or create worktrees there without asking.
   colors via `syntax::language_name`, line numbers, `cmd-f`), Markdown
   rendered (relative images beside the file) or as source. Listing and
   file are read again each poll while the panel shows (the code keeps its
-  scroll); open folders and the shown file are saved per worktree
+  scroll; a listing that took long waits twenty times as long, `list_took`); open folders and the shown file are saved per worktree
   (`WorktreeView::browser_dirs`, `browser_file`). Over 2 MB, binary
   (a NUL in the first 8000 bytes) and submodules show a note instead.
 - **Pull requests and Issues plugins** (`app/pulls.rs`, `app/issues.rs`): a list
@@ -633,8 +636,9 @@ never commit, push or create worktrees there without asking.
   instead of `self.repo` (`active_root()` / `project_open()` mean either),
   one place to work (`model::load_folder`: the folder as a main checkout,
   `WorktreeInfo::folder`, status clean) with conversations and the
-  terminal. Everything Git stays off: no review panel or rail, no Git
-  bar, no "+" worktree, no `gh` calls; the header is `folder /
+  terminal. Everything Git stays off: no Git bar, no "+" worktree, no
+  `gh` calls, and the right rail holds the Files plugin alone
+  (`has_plugin`; `SUPERGIT_TAB=files` opens it); the header is `folder /
   conversation`, the tree draws a folder icon (`Projects::folders`,
   saved, so folded projects draw right before they load). A folder owns
   only the sessions started in it, not those of repositories inside it.

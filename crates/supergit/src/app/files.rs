@@ -1,6 +1,8 @@
 //! The Files panel (`ReviewTab::Files`, `MOD-shift-e`): the worktree's
 //! files as a folder tree — what Git tracks and the untracked files it does
-//! not ignore (`sg_git::list_files`) — searchable by path. A file picked in
+//! not ignore (`sg_git::list_files`; a folder without Git, whose only plugin
+//! this is: its files minus what its `.gitignore` files ignore,
+//! `sg_git::list_folder_files`) — searchable by path. A file picked in
 //! it opens right of it, as a diff beside its file list (the bar's first
 //! button hides the tree), read-only: code with syntax colors and line
 //! numbers in gpui-kit's `Editor` (selection, `MOD-f` search), Markdown
@@ -102,6 +104,9 @@ pub(super) struct Browser {
     listed: Option<PathBuf>,
     /// When the listing was last asked for; `None`: due.
     listed_at: Option<Instant>,
+    /// How long the last listing took, waiting for a thread included: a
+    /// slow one (a big folder walked file by file) comes again less often.
+    list_took: Duration,
     list_task: Option<Task<()>>,
     rows: Option<Rows>,
     /// The query the list was last scrolled for: another starts at the top.
@@ -170,6 +175,7 @@ impl Browser {
             cached: Vec::new(),
             listed: None,
             listed_at: None,
+            list_took: Duration::ZERO,
             list_task: None,
             rows: None,
             scrolled_for: String::new(),
@@ -195,6 +201,7 @@ impl Browser {
         self.cached.clear();
         self.listed = None;
         self.listed_at = None;
+        self.list_took = Duration::ZERO;
         self.list_task = None;
         self.rows = None;
         self.shown = None;
@@ -229,7 +236,7 @@ impl SuperGitApp {
     /// missing or due (a poll's time has passed). Cheap otherwise; called
     /// on every render of the panel and after every poll.
     pub(super) fn ensure_files(&mut self, cx: &mut Context<Self>) {
-        if self.tab != ReviewTab::Files || !self.review_shown() || self.repo.is_none() {
+        if self.tab != ReviewTab::Files || !self.review_shown() {
             return;
         }
         let Some(worktree) = self.selected.clone() else {
@@ -262,9 +269,9 @@ impl SuperGitApp {
             browser.rows = None;
             browser.scroll = UniformListScrollHandle::new();
         }
-        let due = browser
-            .listed_at
-            .is_none_or(|at| at.elapsed() >= POLL_INTERVAL);
+        // A listing takes at most a twentieth of the time.
+        let interval = POLL_INTERVAL.max(browser.list_took * 20);
+        let due = browser.listed_at.is_none_or(|at| at.elapsed() >= interval);
         if due && browser.list_task.is_none() {
             self.list_worktree_files(worktree.clone(), cx);
         }
@@ -301,13 +308,20 @@ impl SuperGitApp {
 
     fn list_worktree_files(&mut self, worktree: PathBuf, cx: &mut Context<Self>) {
         let previous = self.browser.listing.value().cloned();
+        let folder = self.folder.is_some();
         self.browser.list_task = Some(cx.spawn(async move |this, cx| {
             let dir = worktree.clone();
+            let started = Instant::now();
             // `None`: the same files as `previous` (no tree to build).
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let listing = sg_git::list_files(&dir).map_err(model::git_error_message)?;
+                    let listing = if folder {
+                        sg_git::list_folder_files(&dir)
+                    } else {
+                        sg_git::list_files(&dir)
+                    }
+                    .map_err(model::git_error_message)?;
                     if previous.is_some_and(|old| {
                         old.truncated == listing.truncated && old.files == listing.files
                     }) {
@@ -334,6 +348,7 @@ impl SuperGitApp {
                 let browser = &mut this.browser;
                 browser.list_task = None;
                 browser.listed_at = Some(Instant::now());
+                browser.list_took = started.elapsed();
                 match result {
                     // The same files: the rows on screen stay.
                     Ok(None) => match &browser.listing {

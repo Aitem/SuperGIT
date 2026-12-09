@@ -13,6 +13,8 @@ serde_json.workspace = true
 # Lines up unchanged lines around difftastic's changes (already in the tree).
 similar = "2.7"
 tempfile = "3"
+# Walks folders without Git, honoring their .gitignore files (already in the tree).
+ignore = "0.4"
 libc = "0.2"
 git2 = { version = "=0.21.0", default-features = false, features = ["vendored-libgit2"], optional = true }
 

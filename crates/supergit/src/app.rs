@@ -441,15 +441,22 @@ impl SuperGitApp {
             Some(model::Project::Folder(root)) => (None, Some(root)),
             None => (None, None),
         };
-        // `SUPERGIT_TAB` opens the review panel on that tab.
-        let tab = match &repo {
-            Some(repo) => {
-                let view = persisted.repositories.entry(repo.root.clone()).or_default();
-                if let Some(tab) = initial_tab() {
+        // `SUPERGIT_TAB` opens the review panel on that tab (a folder
+        // project's only plugin is Files).
+        let tab = match repo.as_ref().map(|repo| &repo.root).or(folder.as_ref()) {
+            Some(root) => {
+                let view = persisted.repositories.entry(root.clone()).or_default();
+                if let Some(tab) =
+                    initial_tab().filter(|tab| repo.is_some() || *tab == ReviewTab::Files)
+                {
                     view.review_tab = tab;
                     view.review_open = true;
                 }
-                view.review_tab
+                if repo.is_some() {
+                    view.review_tab
+                } else {
+                    ReviewTab::Files
+                }
             }
             None => initial_tab().unwrap_or_default(),
         };
@@ -644,9 +651,8 @@ impl SuperGitApp {
     /// The room left of the worktree's rail: the conversation's column
     /// and the review panel's share it.
     fn body_width(&self, window: &Window, cx: &App) -> f32 {
-        // A worktree's rail stays at the right edge, panel open or not (a
-        // folder project has none).
-        let rail = if self.selected.is_some() && self.repo.is_some() {
+        // A worktree's rail stays at the right edge, panel open or not.
+        let rail = if self.selected.is_some() && self.project_open() {
             RAIL_WIDTH
         } else {
             0.
@@ -660,10 +666,15 @@ impl SuperGitApp {
         self.selected.is_some() && self.review_open()
     }
 
-    /// The review panel is open: only a repository has one (a folder
-    /// project has nothing to review).
+    /// The review panel is open on one of the project's plugins.
     fn review_open(&self) -> bool {
-        self.repo.is_some() && self.repository_view().review_open
+        self.has_plugin(self.tab) && self.repository_view().review_open
+    }
+
+    /// The active project has this plugin: a repository has every one, a
+    /// folder without Git the Files plugin alone.
+    fn has_plugin(&self, tab: ReviewTab) -> bool {
+        self.repo.is_some() || (self.folder.is_some() && tab == ReviewTab::Files)
     }
 
     /// The conversation is on screen under the worktree's header: always,
@@ -2269,6 +2280,9 @@ impl SuperGitApp {
             self.commit_files_layout = cx.new(|_| ResizableState::default());
             self.chat_open = self.repository_view().chat_open;
             self.tab = self.repository_view().review_tab;
+            if !self.has_plugin(self.tab) {
+                self.tab = ReviewTab::Files;
+            }
             self.restore_project(cx);
         } else {
             self.selected = None; // re-pick the worktree containing `path`
@@ -2789,12 +2803,11 @@ impl SuperGitApp {
     /// `cmd-l`: hides the conversation, so the review panel takes its room
     /// (opening on its tab if it was hidden), or shows it again.
     pub fn toggle_claude(&mut self, _: &ToggleClaude, window: &mut Window, cx: &mut Context<Self>) {
-        // A folder project has no review panel to give the room to.
-        if self.folder.is_some() {
-            self.flash("A folder without Git has nothing to review", false, cx);
-            return;
-        }
         if self.chat_shown() {
+            // A folder project's only plugin is Files.
+            if !self.has_plugin(self.tab) {
+                self.tab = ReviewTab::Files;
+            }
             self.chat_open = false;
             let tab = self.tab;
             let opened = self.repository_view_mut().is_some_and(|view| {
@@ -3202,11 +3215,7 @@ impl SuperGitApp {
         };
 
         let body = self.render_worktree_body(&info, window_buttons, window, cx);
-        // A folder project has nothing to review: no rail.
-        let rail = self
-            .repo
-            .is_some()
-            .then(|| self.render_review_rail(&info, cx));
+        let rail = self.render_review_rail(&info, cx);
         // The rail at the right edge from the column's top, as the collapsed
         // sidebar's at the left: the headers end at it. Elastic: wide
         // content (a long commit message, a diff line) must not push the
@@ -3216,7 +3225,7 @@ impl SuperGitApp {
             .min_w_0()
             .h_full()
             .child(div().flex_1().min_w_0().h_full().child(body))
-            .children(rail)
+            .child(rail)
             .into_any_element()
     }
 
@@ -3436,7 +3445,7 @@ impl SuperGitApp {
 
     /// Shows the review panel on `tab`, opening it if it is hidden.
     fn set_tab(&mut self, tab: ReviewTab, cx: &mut Context<Self>) {
-        if self.repo.is_none() {
+        if !self.has_plugin(tab) {
             return;
         }
         let Some(view) = self.repository_view_mut() else {
@@ -3456,8 +3465,11 @@ impl SuperGitApp {
     /// A rail button: shows the review panel on `tab`, or hides it when it
     /// already shows `tab` (the conversation then takes the room again).
     fn toggle_review(&mut self, tab: ReviewTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.folder.is_some() {
-            self.flash("A folder without Git has nothing to review", false, cx);
+        if !self.has_plugin(tab) {
+            if self.folder.is_some() {
+                let what = tab.title().to_lowercase();
+                self.flash(format!("A folder without Git has no {what}"), false, cx);
+            }
             return;
         }
         let current = self.tab;
@@ -5233,8 +5245,9 @@ impl SuperGitApp {
 
     /// The rail at the right edge, from the column's top (the window's on
     /// macOS), drawn as the collapsed sidebar's at the left: one square per
-    /// review panel (History, Changes, Pull requests, Issues, Files), a line
-    /// under each; the first one's meets the headers' beside it. A click
+    /// plugin (History, Changes, Pull requests, Issues, Files; Files alone
+    /// in a folder without Git), a line under each; the first one's meets
+    /// the headers' beside it. A click
     /// shows that panel right of the conversation, or hides it when it is
     /// the one shown. The shown one sits on a background; hovered, a square
     /// shows its name at once to its left. Every square is as wide as the
@@ -5296,37 +5309,42 @@ impl SuperGitApp {
                 format!("Files ({MOD}-shift-e)"),
             ),
         ];
-        let squares = items.map(|(tab, id, icon, label)| {
-            let shown = open && self.tab == tab;
-            let square = rail_square(id, theme.sidebar_border)
-                .when(shown, |el| el.bg(theme.sidebar_accent))
-                .hover(|el| {
-                    el.bg(if shown {
-                        theme.sidebar_accent
-                    } else {
-                        theme.list_hover
-                    })
-                })
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.toggle_review(tab, window, cx)),
-                )
-                .child(
-                    Icon::new(icon)
-                        .with_size(Size::Medium)
-                        .text_color(if shown {
-                            theme.foreground
+        // A folder without Git: the Files plugin alone.
+        let squares: Vec<_> = items
+            .into_iter()
+            .filter(|(tab, ..)| self.has_plugin(*tab))
+            .map(|(tab, id, icon, label)| {
+                let shown = open && self.tab == tab;
+                let square = rail_square(id, theme.sidebar_border)
+                    .when(shown, |el| el.bg(theme.sidebar_accent))
+                    .hover(|el| {
+                        el.bg(if shown {
+                            theme.sidebar_accent
                         } else {
-                            theme.muted_foreground
-                        }),
-                );
-            rail_label(
-                SharedString::from(format!("{id}-label")),
-                label.into(),
-                square,
-                LabelSide::Left,
-                &theme,
-            )
-        });
+                            theme.list_hover
+                        })
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.toggle_review(tab, window, cx)),
+                    )
+                    .child(
+                        Icon::new(icon)
+                            .with_size(Size::Medium)
+                            .text_color(if shown {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            }),
+                    );
+                rail_label(
+                    SharedString::from(format!("{id}-label")),
+                    label.into(),
+                    square,
+                    LabelSide::Left,
+                    &theme,
+                )
+            })
+            .collect();
         v_flex()
             .id("review-rail")
             .w(px(RAIL_WIDTH))
@@ -5413,8 +5431,7 @@ impl SuperGitApp {
         } else {
             let chat = if self.chat_shown() { CHAT_MIN } else { 0. };
             let review = if self.review_shown() { REVIEW_MIN } else { 0. };
-            let rail = if self.repo.is_some() { RAIL_WIDTH } else { 0. };
-            chat + review + rail
+            chat + review + RAIL_WIDTH
         };
         let max = (window.viewport_size().width.as_f32() - rest).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         div()

@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use sg_git::{FileKind, WorktreeFile, list_files};
+use sg_git::{FileKind, WorktreeFile, list_files, list_folder_files};
 
 fn git(path: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -114,4 +114,45 @@ fn a_submodule_is_one_entry() {
             file("vendor/lib", FileKind::Submodule),
         ]
     );
+}
+
+#[test]
+fn a_folder_without_git_lists_its_files_minus_what_its_ignore_files_ignore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, ".gitignore", "target/\n*.log\n");
+    write(root, ".config/settings.toml", "a = 1\n");
+    write(root, "src/main.rs", "fn main() {}\n");
+    write(root, "Документы/заметка.md", "# Привет\n");
+    write(root, "target/debug/app", "ignored\n");
+    write(root, "build.log", "ignored\n");
+    // A repository inside: its files by its own rules, without its `.git`.
+    write(root, "vendor/lib/.gitignore", "dist/\n");
+    write(root, "vendor/lib/.git/HEAD", "ref: refs/heads/main\n");
+    write(root, "vendor/lib/lib.rs", "\n");
+    write(root, "vendor/lib/dist/out.js", "ignored\n");
+    // Listed, not followed.
+    std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
+
+    let listing = list_folder_files(root).unwrap();
+    assert!(!listing.truncated);
+    assert_eq!(
+        listing.files,
+        [
+            ".config/settings.toml",
+            ".gitignore",
+            "link",
+            "src/main.rs",
+            "vendor/lib/.gitignore",
+            "vendor/lib/lib.rs",
+            "Документы/заметка.md",
+        ]
+        .map(|path| file(path, FileKind::Untracked))
+    );
+}
+
+#[test]
+fn a_missing_folder_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(list_folder_files(&dir.path().join("gone")).is_err());
 }
