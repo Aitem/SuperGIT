@@ -581,11 +581,15 @@ never commit, push or create worktrees there without asking.
   colors via `syntax::language_name`, line numbers, `cmd-f`), Markdown
   rendered (relative images beside the file) and CSV/TSV as a table
   (`app/files/csv.rs`: parsed where the file is read, gpui-component's
-  `DataTable`, the first row the header, numbers aligned right; cells
-  picked as in a spreadsheet by the cells themselves, the table's own
-  one-at-a-time selection off: click, drag, Shift-click, row numbers,
-  headers, `#` or `MOD-a` for all; `MOD-c` or the right-click menu copies
-  them as tab-separated values), or as source. Listing and
+  `DataTable`, the first row the header, numbers aligned right; a click
+  on a header sorts: ascending, descending, the file's order, worked out
+  off the main thread, numbers by value, text with digits by value, the
+  `#` column keeping the file's row numbers; cells picked as in a
+  spreadsheet by the cells themselves, the table's own one-at-a-time
+  selection and sort buttons off: click, drag, Shift-click, row numbers,
+  a drag over headers or a Shift-click on one, `#` or `MOD-a` for all;
+  `MOD-c` or the right-click menu copies them as tab-separated values,
+  in the order shown), or as source. Listing and
   file are read again each poll while the panel shows (the code keeps its
   scroll; a listing that took long waits twenty times as long, `list_took`); open folders and the shown file are saved per worktree
   (`WorktreeView::browser_dirs`, `browser_file`). Over 2 MB, binary

@@ -8,14 +8,21 @@
 //! a column's edge fits it). The first row is the header; a `#` column
 //! numbers the rest; columns whose values are all numbers align right.
 //!
-//! Cells are picked as in a spreadsheet ([`Selection`]): a click picks
-//! one, a drag or a Shift-click a block of them, a row's number or a
-//! column's header the whole row or column (dragged or Shift-clicked,
-//! several), the `#` header everything (`MOD-a` too); Escape lets go.
-//! `MOD-c` copies them as tab-separated values, which spreadsheets paste
-//! as cells (columns bring their header along), one cell as its bare
-//! value. A right click offers the same.
+//! A click on a column's header sorts the rows by it ([`Table::sorted`],
+//! off the main thread): ascending, then descending, then the file's
+//! order again. Numbers sort by value, text ignoring case with digits by
+//! value (`item2` before `item10`), empty values last; rows keep their
+//! file's number in the `#` column.
+//!
+//! Cells are picked as in a spreadsheet ([`Selection`]), in the order
+//! shown: a click picks one, a drag or a Shift-click a block of them, a
+//! row's number the whole row, a drag over headers or a Shift-click on one
+//! whole columns, the `#` header everything (`MOD-a` too); Escape lets
+//! go. `MOD-c` copies them as tab-separated values, which spreadsheets
+//! paste as cells (columns bring their header along), one cell as its
+//! bare value. A right click offers the same.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -50,6 +57,9 @@ const CELL_PADDING: f32 = 20.;
 /// themselves (their columns have none), so a cell's whole area takes
 /// the pointer and shows it picked.
 const CELL_INSET: Pixels = px(6.);
+/// Room a header keeps beside its name for the sort arrow and the gap
+/// before it.
+const SORT_ROOM: f32 = 16.;
 
 /// A CSV file parsed: its header and rows, as many values in each as in
 /// the widest row.
@@ -111,15 +121,17 @@ impl Table {
     /// What `MOD-c` copies for `selection`, and what to say about it: one
     /// cell's value as it is, else rows of tab-separated values (quoted
     /// when they hold a tab, a line break or a quote), columns with their
-    /// header first.
-    fn copy(&self, selection: &Selection) -> Option<(String, String)> {
+    /// header first. The selection's rows are those shown, the file's
+    /// rows in `order` (none: the file's order).
+    fn copy(&self, selection: &Selection, order: &[usize]) -> Option<(String, String)> {
         let rows = selection.rows(self);
         let cols = selection.cols(self);
         if cols.is_empty() || (rows.is_empty() && selection.span != Span::Columns) {
             return None;
         }
+        let file_row = |row: usize| order.get(row).copied().unwrap_or(row);
         if selection.span == Span::Cells && rows.len() == 1 && cols.len() == 1 {
-            let value = self.value(rows.start, cols.start)?;
+            let value = self.value(file_row(rows.start), cols.start)?;
             return Some((value.to_string(), "Cell copied".into()));
         }
         let line = |values: &[SharedString]| {
@@ -132,7 +144,11 @@ impl Table {
         let header = (selection.span == Span::Columns).then(|| line(&self.header));
         let lines: Vec<String> = header
             .into_iter()
-            .chain(self.rows[rows.clone()].iter().map(|row| line(row)))
+            .chain(
+                rows.clone()
+                    .filter_map(|row| self.rows.get(file_row(row)))
+                    .map(|row| line(row)),
+            )
             .collect();
         let done = match selection.span {
             Span::Cells => format!("{} cells copied", rows.len() * cols.len()),
@@ -143,6 +159,94 @@ impl Table {
             Span::Columns => format!("{} columns copied", cols.len()),
         };
         Some((lines.join("\n"), done))
+    }
+
+    /// The file's rows in the order of column `col`'s values: numbers by
+    /// value in a numeric column, else text ignoring case with digits by
+    /// value ([`natural_cmp`]); empty values last either way, equal ones
+    /// in the file's order.
+    pub(super) fn sorted(&self, col: usize, direction: Direction) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.rows.len()).collect();
+        /// A row's value in the column, unless it is empty.
+        fn value(row: &[SharedString], col: usize) -> Option<&str> {
+            let value = row.get(col).map_or("", |value| value.trim());
+            (!value.is_empty()).then_some(value)
+        }
+        if self.numeric.get(col).copied().unwrap_or(false) {
+            let keys: Vec<Option<f64>> = self
+                .rows
+                .iter()
+                .map(|row| value(row, col).and_then(|v| v.parse().ok()))
+                .collect();
+            order.sort_by(|&a, &b| by_key(keys[a], keys[b], direction, f64::total_cmp));
+        } else {
+            let keys: Vec<Option<String>> = self
+                .rows
+                .iter()
+                .map(|row| value(row, col).map(str::to_lowercase))
+                .collect();
+            order.sort_by(|&a, &b| {
+                by_key(keys[a].as_deref(), keys[b].as_deref(), direction, |a, b| {
+                    natural_cmp(a, b)
+                })
+            });
+        }
+        order
+    }
+}
+
+/// Which way a column sorts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Direction {
+    Ascending,
+    Descending,
+}
+
+/// `a` against `b` in `direction`, a missing key after any other.
+fn by_key<T: Copy>(
+    a: Option<T>,
+    b: Option<T>,
+    direction: Direction,
+    cmp: impl Fn(&T, &T) -> Ordering,
+) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => match direction {
+            Direction::Ascending => cmp(&a, &b),
+            Direction::Descending => cmp(&b, &a),
+        },
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+/// Text order with runs of digits compared by value: `item2` before
+/// `item10`, `007` beside `7`.
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a, b);
+    loop {
+        let (Some(x), Some(y)) = (a.chars().next(), b.chars().next()) else {
+            return a.len().cmp(&b.len());
+        };
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            // Digits are ASCII: cutting after them stays on a boundary.
+            let end = |s: &str| s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+            let (da, db) = (end(a), end(b));
+            let (na, nb) = (
+                a[..da].trim_start_matches('0'),
+                b[..db].trim_start_matches('0'),
+            );
+            let order = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+            if order != Ordering::Equal {
+                return order;
+            }
+            (a, b) = (&a[da..], &b[db..]);
+        } else {
+            if x != y {
+                return x.cmp(&y);
+            }
+            (a, b) = (&a[x.len_utf8()..], &b[y.len_utf8()..]);
+        }
     }
 }
 
@@ -357,15 +461,27 @@ fn is_number(value: &str) -> bool {
 }
 
 /// The table's data for gpui-component's `DataTable` (column 0 numbers
-/// the rows, column `n` is the file's `n - 1`) and what is picked in it.
-/// The cells pick themselves ([`pickable`]): the table's own selection,
-/// one cell, row or column at a time, stays off.
+/// the rows, column `n` is the file's `n - 1`; row `r` is the file's
+/// `order[r]`), how it is sorted and what is picked in it. The cells and
+/// headers pick and sort themselves ([`pickable`]): the table's own
+/// selection, one cell, row or column at a time, and its sort buttons
+/// stay off.
 pub(super) struct CsvDelegate {
     table: Arc<Table>,
     selection: Option<Selection>,
     /// The left button went down in the table and has not come up: the
     /// selection follows the pointer.
     dragging: bool,
+    /// The header the left button went down on, not dragged off it yet:
+    /// released on it, the rows sort by its column.
+    pressed_header: Option<usize>,
+    /// The column the rows sort by, and which way.
+    sort: Option<(usize, Direction)>,
+    /// The file's rows in the order shown; empty: the file's order (also
+    /// while a sort is being worked out).
+    order: Arc<[usize]>,
+    /// Counts the sorts asked for: only the last one's order is applied.
+    sorting: u64,
     /// The table's focus: where the right-click menu's actions go.
     focus: Option<FocusHandle>,
 }
@@ -376,18 +492,51 @@ impl CsvDelegate {
             table,
             selection: None,
             dragging: false,
+            pressed_header: None,
+            sort: None,
+            order: Arc::from([]),
+            sorting: 0,
             focus: None,
         }
     }
 
-    /// The file read again: its new values, the same cells picked.
-    pub(super) fn set_table(&mut self, table: Arc<Table>) {
+    /// The file read again: its new values, the same cells picked and
+    /// the same sort (worked out again by [`resort`]; until then the old
+    /// order, if it still fits).
+    fn set_table(&mut self, table: Arc<Table>) {
+        if self.order.len() != table.rows.len() {
+            self.order = Arc::from([]);
+        }
         self.table = table;
+    }
+
+    /// The file's row shown as row `row`.
+    fn file_row(&self, row: usize) -> usize {
+        self.order.get(row).copied().unwrap_or(row)
     }
 
     /// What `MOD-c` copies now, and what to say about it.
     pub(super) fn copy(&self) -> Option<(String, String)> {
-        self.table.copy(self.selection.as_ref()?)
+        self.table.copy(self.selection.as_ref()?, &self.order)
+    }
+
+    /// A click on column `col`'s header: ascending, descending, then the
+    /// file's order. Picked cells and rows let go (they would be other
+    /// values now); picked columns stay.
+    fn cycle_sort(&mut self, col: usize) {
+        self.sort = match self.sort {
+            Some((sorted, Direction::Ascending)) if sorted == col => {
+                Some((col, Direction::Descending))
+            }
+            Some((sorted, Direction::Descending)) if sorted == col => None,
+            _ => Some((col, Direction::Ascending)),
+        };
+        if self
+            .selection
+            .is_some_and(|selection| selection.span != Span::Columns)
+        {
+            self.selection = None;
+        }
     }
 
     /// Picks every cell, as the `#` header does.
@@ -400,20 +549,35 @@ impl CsvDelegate {
             &self.table,
         );
         self.dragging = false;
+        self.pressed_header = None;
     }
 
     /// Lets go of the picked cells; whether there were any.
     fn deselect(&mut self) -> bool {
         self.dragging = false;
+        self.pressed_header = None;
         self.selection.take().is_some()
     }
 
-    /// The left button down at `hit`: picks it, or with Shift stretches
-    /// the selection to it; then a drag stretches it on (not from the `#`
-    /// header, which picks everything).
+    /// The left button down at `hit`. On a column's header it waits for
+    /// the release (a click sorts, a drag picks columns); with Shift it
+    /// picks the column, or stretches picked columns to it. Elsewhere it
+    /// picks `hit`, or with Shift stretches the selection to it. Then a
+    /// drag stretches it on (not from the `#` header, which picks
+    /// everything).
     fn press(&mut self, hit: Hit, extend: bool) {
-        match &mut self.selection {
-            Some(selection) if extend => {
+        self.pressed_header = None;
+        let header = hit.row.is_none().then_some(hit.col).flatten();
+        match (header, &mut self.selection) {
+            (Some(col), _) if !extend => {
+                self.pressed_header = Some(col);
+                self.dragging = true;
+                return;
+            }
+            (Some(_), Some(selection)) if selection.span == Span::Columns => {
+                selection.reach(hit);
+            }
+            (None, Some(selection)) if extend => {
                 selection.reach(hit);
             }
             _ => self.selection = Selection::at(hit, &self.table),
@@ -422,7 +586,8 @@ impl CsvDelegate {
     }
 
     /// The pointer over `hit` with the left button `pressed` or not: a
-    /// drag stretches the selection to it. Whether the selection changed.
+    /// drag stretches the selection to it (dragged off a header, it picks
+    /// columns from that one). Whether the selection changed.
     fn hover(&mut self, hit: Hit, pressed: bool) -> bool {
         if !self.dragging {
             return false;
@@ -430,17 +595,42 @@ impl CsvDelegate {
         if !pressed {
             // The button came up outside the cells.
             self.dragging = false;
+            self.pressed_header = None;
             return false;
+        }
+        if let Some(col) = self.pressed_header {
+            let header = Hit {
+                row: None,
+                col: Some(col),
+            };
+            if hit == header {
+                return false;
+            }
+            self.pressed_header = None;
+            self.selection = Selection::at(header, &self.table);
+            if let Some(selection) = &mut self.selection {
+                selection.reach(hit);
+            }
+            return true;
         }
         self.selection
             .as_mut()
             .is_some_and(|selection| selection.reach(hit))
     }
 
+    /// The left button up over `hit`: the drag is over. Released on the
+    /// header it went down on, that column is the one to sort by.
+    fn release(&mut self, hit: Hit) -> Option<usize> {
+        self.dragging = false;
+        let col = self.pressed_header.take()?;
+        (hit.row.is_none() && hit.col == Some(col)).then_some(col)
+    }
+
     /// A right click at `hit`: what the menu will act on. The selection
     /// stays when it holds `hit`, else `hit` is picked.
     fn point(&mut self, hit: Hit) {
         self.dragging = false;
+        self.pressed_header = None;
         let table = &self.table;
         if !self
             .selection
@@ -469,15 +659,35 @@ impl CsvDelegate {
     /// A column `chars` characters wide, in whole pixels: cells of
     /// fractional widths leave hairline gaps in a picked block.
     fn width(chars: usize) -> Pixels {
-        px((chars.clamp(3, MAX_COLUMN_CHARS) as f32 * CHAR_WIDTH + CELL_PADDING).round())
+        Self::whole(chars.clamp(3, MAX_COLUMN_CHARS) as f32 * CHAR_WIDTH)
+    }
+
+    /// A column whose text is `content` wide, in whole pixels.
+    fn whole(content: f32) -> Pixels {
+        px((content + CELL_PADDING).round())
+    }
+
+    /// The width file column `col`'s text takes, at most `max_chars`
+    /// characters of it: its longest value, or its header beside the
+    /// sort arrow.
+    fn content_width(&self, col: usize, max_chars: usize) -> f32 {
+        let chars = |count: usize| count.min(max_chars) as f32 * CHAR_WIDTH;
+        let values = chars(self.table.chars[col]);
+        let header = chars(self.table.header[col].chars().count()) + SORT_ROOM;
+        values.max(header)
     }
 }
 
 /// A cell, row number or header of the table, as wide and tall as its
 /// place (its column has no padding) and picking `hit` when pressed,
-/// dragged over or right-clicked. Either press focuses the table, for
-/// `MOD-c` (the table's right-click menu keeps a right press from it).
-fn pickable(cell: Div, hit: Hit, cx: &mut Context<TableState<CsvDelegate>>) -> Div {
+/// dragged over or right-clicked, and a header sorting when clicked.
+/// Either press focuses the table, for `MOD-c` (the table's right-click
+/// menu keeps a right press from it).
+fn pickable<E: InteractiveElement>(
+    cell: E,
+    hit: Hit,
+    cx: &mut Context<TableState<CsvDelegate>>,
+) -> E {
     cell.on_mouse_down(
         MouseButton::Left,
         cx.listener(move |state, event: &MouseDownEvent, window, cx| {
@@ -502,8 +712,42 @@ fn pickable(cell: Div, hit: Hit, cx: &mut Context<TableState<CsvDelegate>>) -> D
     }))
     .on_mouse_up(
         MouseButton::Left,
-        cx.listener(|state, _: &MouseUpEvent, _, _| state.delegate_mut().dragging = false),
+        cx.listener(move |state, _: &MouseUpEvent, _, cx| {
+            if let Some(col) = state.delegate_mut().release(hit) {
+                state.delegate_mut().cycle_sort(col);
+                resort(state, cx);
+            }
+        }),
     )
+}
+
+/// Puts the rows in the order of the table's sort. A big file takes a
+/// while, so the order is worked out off the main thread (the header
+/// shows the sort at once); the last sort asked for wins.
+fn resort(state: &mut TableState<CsvDelegate>, cx: &mut Context<TableState<CsvDelegate>>) {
+    let delegate = state.delegate_mut();
+    delegate.sorting += 1;
+    let sorting = delegate.sorting;
+    cx.notify();
+    let Some((col, direction)) = delegate.sort else {
+        delegate.order = Arc::from([]);
+        return;
+    };
+    let table = delegate.table.clone();
+    cx.spawn(async move |state, cx| {
+        let order = cx
+            .background_executor()
+            .spawn(async move { table.sorted(col, direction) })
+            .await;
+        let _ = state.update(cx, |state, cx| {
+            let delegate = state.delegate_mut();
+            if delegate.sorting == sorting {
+                delegate.order = order.into();
+                cx.notify();
+            }
+        });
+    })
+    .detach();
 }
 
 /// A cell's place: its whole area, the text inset from the sides.
@@ -536,7 +780,10 @@ impl TableDelegate for CsvDelegate {
             SharedString::from(format!("column-{col}")),
             self.table.header[col].clone(),
         )
-        .width(Self::width(self.table.chars[col]))
+        .width(Self::whole(
+            self.content_width(col, MAX_COLUMN_CHARS)
+                .max(3. * CHAR_WIDTH),
+        ))
         .min_width(px(40.))
         .p_0()
         .movable(false);
@@ -553,9 +800,11 @@ impl TableDelegate for CsvDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> Option<Pixels> {
-        let chars = *self.table.chars.get(col_ix.checked_sub(1)?)?;
+        let col = col_ix
+            .checked_sub(1)
+            .filter(|col| *col < self.table.chars.len())?;
         // The cells' inset is theirs, not the column's padding.
-        Some(px(chars.max(1) as f32 * CHAR_WIDTH) + CELL_INSET * 2.)
+        Some(px(self.content_width(col, usize::MAX)) + CELL_INSET * 2.)
     }
 
     fn render_th(
@@ -569,16 +818,57 @@ impl TableDelegate for CsvDelegate {
             Some(col) => self.table.header[col].clone(),
             None => "#".into(),
         };
+        let name = one_line(&name);
         let picked = col.is_some_and(|col| self.header_picked(col));
-        let active = cx.theme().table_active;
+        let sorted = col.and_then(|col| {
+            self.sort
+                .filter(|(sorted, _)| *sorted == col)
+                .map(|(_, direction)| direction)
+        });
+        let tip: SharedString = match (col, sorted) {
+            (None, _) => format!("Pick every cell ({MOD}-a)").into(),
+            (Some(_), Some(Direction::Ascending)) => format!("Sort by {name}, descending").into(),
+            (Some(_), Some(Direction::Descending)) => "Show the file's order".into(),
+            (Some(_), None) => format!("Sort by {name}; Shift-click picks the column").into(),
+        };
+        // The arrow sits on the name's inner side, so the name stays put.
+        let right = col.is_none_or(|col| self.table.numeric[col]);
+        let arrow = sorted.map(|direction| {
+            Icon::new(match direction {
+                Direction::Ascending => IconName::ChevronUp,
+                Direction::Descending => IconName::ChevronDown,
+            })
+            .size_3()
+            .flex_none()
+        });
+        let label = div().min_w_0().truncate().child(name);
+        let theme = cx.theme();
+        let (active, hover) = (theme.table_active, theme.table_hover);
         let header = cell_box()
+            .id(("csv-header", col_ix))
             .flex_1()
             // The table keeps room for a sort icon right of a header that
             // has its own padding; there is none.
             .mr(-CELL_INSET)
+            .gap_1()
             .font_weight(FontWeight::SEMIBOLD)
-            .child(div().w_full().truncate().child(one_line(&name)))
-            .when(picked, |header| header.bg(active));
+            .cursor_pointer()
+            .map(|header| {
+                if right {
+                    header.justify_end().children(arrow).child(label)
+                } else {
+                    header.child(label).children(arrow)
+                }
+            })
+            .map(|header| {
+                if picked {
+                    header.bg(active)
+                } else {
+                    header.hover(move |style| style.bg(hover))
+                }
+            })
+            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            .tooltip_show_delay(crate::TOOLTIP_DELAY);
         pickable(header, Hit { row: None, col }, cx)
     }
 
@@ -597,16 +887,17 @@ impl TableDelegate for CsvDelegate {
             row: Some(row_ix),
             col,
         };
+        let file_row = self.file_row(row_ix);
         let cell = match col {
             None => {
                 let picked = self.row_number_picked(row_ix);
                 cell_box()
                     .text_color(if picked { foreground } else { muted })
                     .when(picked, |cell| cell.bg(active))
-                    .child(div().w_full().child((row_ix + 1).to_string()))
+                    .child(div().w_full().child((file_row + 1).to_string()))
             }
             Some(col) => {
-                let value = self.table.value(row_ix, col).map(one_line);
+                let value = self.table.value(file_row, col).map(one_line);
                 let cell =
                     cell_box().child(div().w_full().truncate().child(value.unwrap_or_default()));
                 // A picked cell, outlined where the block ends.
@@ -633,9 +924,10 @@ impl TableDelegate for CsvDelegate {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        let file_row = self.file_row(row_ix);
         match col_ix.checked_sub(1) {
-            None => Some((row_ix + 1).to_string().into()),
-            Some(col) => self.table.value(row_ix, col).cloned(),
+            None => Some((file_row + 1).to_string().into()),
+            Some(col) => self.table.value(file_row, col).cloned(),
         }
     }
 
@@ -691,8 +983,8 @@ fn one_line(value: &SharedString) -> SharedString {
 
 impl SuperGitApp {
     /// The shown CSV file as a table. The same file read again (it changed
-    /// on disk) keeps the table, its scroll, column widths and picked
-    /// cells, with the new values.
+    /// on disk) keeps the table, its scroll, column widths, sort and
+    /// picked cells, with the new values.
     pub(super) fn render_csv_table(
         &mut self,
         path: &str,
@@ -711,6 +1003,9 @@ impl SuperGitApp {
                 state.update(cx, |state, cx| {
                     state.delegate_mut().set_table(table);
                     state.refresh(cx);
+                    if state.delegate().sort.is_some() {
+                        resort(state, cx);
+                    }
                 });
                 state
             }
@@ -781,7 +1076,10 @@ impl SuperGitApp {
 mod tests {
     use std::sync::Arc;
 
-    use super::{CsvDelegate, Hit, Selection, Table, delimiter, is_number, parse_rows};
+    use super::{
+        CsvDelegate, Direction, Hit, Selection, Table, delimiter, is_number, natural_cmp,
+        parse_rows,
+    };
 
     fn rows(text: &str, delimiter: char) -> Vec<Vec<String>> {
         parse_rows(text, delimiter)
@@ -858,7 +1156,7 @@ mod tests {
         let copy = |from: Hit, to: Hit| {
             let mut selection = Selection::at(from, &table).expect("a table with columns");
             selection.reach(to);
-            table.copy(&selection).expect("cells to copy")
+            table.copy(&selection, &[]).expect("cells to copy")
         };
         let pair = |text: &str, done: &str| (text.to_string(), done.to_string());
         // One cell: its value as it is.
@@ -925,5 +1223,104 @@ mod tests {
         assert!(!delegate.hover(cell(0, 0), true));
         assert_eq!(copied(&delegate).as_deref(), Some("Table copied"));
         assert!(delegate.deselect() && !delegate.deselect());
+    }
+
+    #[test]
+    fn numbers_sort_by_value_text_by_its_digits_and_empty_values_last() {
+        let table = Table::parse(
+            "data.csv",
+            "name,score\nitem10,9.5\nItem2,\nitem1,-3\n,10\nitem2,9.5\n",
+        );
+        let names = |order: Vec<usize>| -> Vec<String> {
+            order
+                .into_iter()
+                .map(|row| table.rows[row][0].to_string())
+                .collect()
+        };
+        // Text: case ignored, `2` before `10`, equal values in the file's
+        // order, the empty value last both ways.
+        assert_eq!(
+            names(table.sorted(0, Direction::Ascending)),
+            ["item1", "Item2", "item2", "item10", ""]
+        );
+        assert_eq!(
+            names(table.sorted(0, Direction::Descending)),
+            ["item10", "Item2", "item2", "item1", ""]
+        );
+        // Numbers by value; the row without one last.
+        assert_eq!(
+            names(table.sorted(1, Direction::Ascending)),
+            ["item1", "item10", "item2", "", "Item2"]
+        );
+        assert_eq!(
+            names(table.sorted(1, Direction::Descending)),
+            ["", "item10", "item2", "item1", "Item2"]
+        );
+        assert_eq!(natural_cmp("a007", "a7"), std::cmp::Ordering::Equal);
+        assert_eq!(natural_cmp("ж2", "ж10"), std::cmp::Ordering::Less);
+        assert_eq!(natural_cmp("abc", "ab"), std::cmp::Ordering::Greater);
+    }
+
+    #[test]
+    fn a_header_click_sorts_and_a_drag_or_shift_picks_columns() {
+        let table = Table::parse("data.csv", "a,b,c\n3,x,1\n1,y,2\n2,z,3\n");
+        let mut delegate = CsvDelegate::new(Arc::new(table));
+        // Pressed and released on the same header: sort by its column.
+        delegate.press(column(0), false);
+        assert!(!delegate.hover(column(0), true));
+        assert_eq!(delegate.release(column(0)), Some(0));
+        assert_eq!(delegate.copy(), None);
+        // Released on another header: no sort.
+        delegate.press(column(0), false);
+        assert_eq!(delegate.release(column(1)), None);
+        // Dragged off a header: columns picked from it.
+        delegate.press(column(1), false);
+        assert!(delegate.hover(column(2), true));
+        assert_eq!(delegate.release(column(2)), None);
+        assert_eq!(
+            delegate.copy().map(|(_, done)| done).as_deref(),
+            Some("2 columns copied")
+        );
+        // Shift-click on a header picks its column, a second stretches.
+        delegate.deselect();
+        delegate.press(column(2), true);
+        assert_eq!(
+            delegate.copy().map(|(text, _)| text).as_deref(),
+            Some("c\n1\n2\n3")
+        );
+        delegate.press(column(1), true);
+        assert_eq!(
+            delegate.copy().map(|(_, done)| done).as_deref(),
+            Some("2 columns copied")
+        );
+    }
+
+    #[test]
+    fn sorting_cycles_and_copies_follow_the_order_shown() {
+        let table = Arc::new(Table::parse("data.csv", "n,v\n3,c\n1,a\n2,b\n"));
+        let mut delegate = CsvDelegate::new(table.clone());
+        delegate.press(cell(0, 1), false);
+        delegate.release(cell(0, 1));
+        delegate.cycle_sort(0);
+        assert_eq!(delegate.sort, Some((0, Direction::Ascending)));
+        // Picked cells would hold other values now: they go.
+        assert_eq!(delegate.copy(), None);
+        delegate.order = table.sorted(0, Direction::Ascending).into();
+        assert_eq!(delegate.file_row(0), 1);
+        delegate.press(row(0), false);
+        delegate.hover(row(1), true);
+        assert_eq!(
+            delegate.copy().map(|(text, _)| text).as_deref(),
+            Some("1\ta\n2\tb")
+        );
+        // Picked columns stay through a sort.
+        delegate.press(column(1), true);
+        delegate.cycle_sort(0);
+        assert_eq!(delegate.sort, Some((0, Direction::Descending)));
+        assert!(delegate.copy().is_some());
+        delegate.cycle_sort(0);
+        assert_eq!(delegate.sort, None);
+        delegate.cycle_sort(1);
+        assert_eq!(delegate.sort, Some((1, Direction::Ascending)));
     }
 }
