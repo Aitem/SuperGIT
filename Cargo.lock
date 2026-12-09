@@ -6289,6 +6289,7 @@ version = "0.4.1"
 dependencies = [
  "anyhow",
  "git2",
+ "ignore",
  "libc",
  "serde",
  "serde_json",

@@ -1,12 +1,13 @@
 //! The files a worktree holds, as a file browser lists them: what Git
 //! tracks plus untracked files its ignore rules let through, never what
 //! they ignore (`target/`, `node_modules/`). Tracked files deleted from the
-//! working tree are left out: there is nothing to show.
+//! working tree are left out: there is nothing to show. A folder without
+//! Git is walked instead, its `.gitignore` files read the same way.
 
 use std::collections::HashSet;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use crate::git_bytes;
 
@@ -19,7 +20,8 @@ pub const MAX_FILES: usize = 100_000;
 pub enum FileKind {
     /// A file Git tracks (symlinks included).
     Tracked,
-    /// A file Git does not track and does not ignore.
+    /// A file Git does not track and does not ignore (every file of a
+    /// folder without Git).
     Untracked,
     /// A submodule's checkout: its files belong to its own repository.
     Submodule,
@@ -85,5 +87,43 @@ pub fn list_files(dir: &Path) -> Result<FileListing> {
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let truncated = files.len() > MAX_FILES;
     files.truncate(MAX_FILES);
+    Ok(FileListing { files, truncated })
+}
+
+/// Lists the files of a folder that is no Git repository, as [`list_files`]
+/// lists a worktree's: hidden ones too, minus what its `.gitignore` and
+/// `.ignore` files and Git's global excludes ignore, and minus the `.git`
+/// folders of repositories inside it. All are [`FileKind::Untracked`];
+/// symlinks are listed, not followed. Unreadable entries are left out.
+pub fn list_folder_files(dir: &Path) -> Result<FileListing> {
+    std::fs::read_dir(dir).map_err(|error| anyhow!("Cannot read {}: {error}", dir.display()))?;
+    let walk = ignore::WalkBuilder::new(dir)
+        .hidden(false)
+        // Only the folder's own rules: nothing above it, no repository's.
+        .parents(false)
+        .require_git(false)
+        .git_exclude(false)
+        .follow_links(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
+        .build();
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for entry in walk.flatten() {
+        if entry.file_type().is_none_or(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(path) = entry.path().strip_prefix(dir) else {
+            continue;
+        };
+        if files.len() == MAX_FILES {
+            truncated = true;
+            break;
+        }
+        files.push(WorktreeFile {
+            path: path.to_string_lossy().into_owned(),
+            kind: FileKind::Untracked,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(FileListing { files, truncated })
 }

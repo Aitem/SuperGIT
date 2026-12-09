@@ -51,7 +51,7 @@ pub use diff_hunk::hunk_patch;
 pub use edit::{
     IndexEdit, IndexHunk, commit, edit_file, edit_hunk, fetch, index_hunks, pull, squash,
 };
-pub use files::{FileKind, FileListing, MAX_FILES, WorktreeFile, list_files};
+pub use files::{FileKind, FileListing, MAX_FILES, WorktreeFile, list_files, list_folder_files};
 pub use log::{
     Commit, CommitAgent, CommitDetails, Fork, ForkParent, RefKind, RefLabel, base_branch,
     commit_details, commit_patch, fork, history, history_refs, log,
