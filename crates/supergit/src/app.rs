@@ -9,7 +9,7 @@ mod drill;
 pub(crate) use drill::BACK_KEYS;
 mod edit;
 mod files;
-pub(crate) use files::{CopyTableSelection, TABLE_KEY_CONTEXT, ToggleFiles};
+pub(crate) use files::{CopyTableSelection, SelectAllCells, TABLE_KEY_CONTEXT, ToggleFiles};
 mod issue_worktree;
 mod issues;
 mod projects;

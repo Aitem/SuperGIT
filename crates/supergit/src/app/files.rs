@@ -28,7 +28,7 @@ use crate::file_tree::Tree;
 
 mod csv;
 
-pub(crate) use csv::{CopyTableSelection, TABLE_KEY_CONTEXT};
+pub(crate) use csv::{CopyTableSelection, SelectAllCells, TABLE_KEY_CONTEXT};
 use gpui_kit::component::table::TableState;
 
 /// Larger files are not shown: the editor handles about 50k lines.
