@@ -6,7 +6,8 @@
 //! it opens right of it, as a diff beside its file list (the bar's first
 //! button hides the tree), read-only: code with syntax colors and line
 //! numbers in gpui-kit's `Editor` (selection, `MOD-f` search), Markdown
-//! rendered with its source a click away. Changed files carry their status
+//! rendered and CSV as a table (`files/csv.rs`), each with its source a
+//! click away. Changed files carry their status
 //! letter, folders that hold changes a dot.
 //!
 //! While the panel is on screen the listing and the shown file are read
@@ -24,6 +25,11 @@ use sg_git::{FileKind, WorktreeFile};
 use super::tree_menus::{copy_item, item};
 use super::*;
 use crate::file_tree::Tree;
+
+mod csv;
+
+pub(crate) use csv::{CopyTableSelection, TABLE_KEY_CONTEXT};
+use gpui_kit::component::table::TableState;
 
 /// Larger files are not shown: the editor handles about 50k lines.
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -56,6 +62,9 @@ struct Rows {
     matched: Option<usize>,
 }
 
+/// A file as read: its worktree, its path there and its stamp.
+type ReadKey = (PathBuf, String, Stamp);
+
 /// A file's size and modification time as read: another stamp on disk
 /// means it changed.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +78,8 @@ enum Content {
         text: SharedString,
         /// The language as syntect names it; `None`: plain text.
         language: Option<&'static str>,
+        /// A CSV file's values, parsed as it was read.
+        table: Option<Arc<csv::Table>>,
     },
     Binary {
         size: u64,
@@ -122,11 +133,12 @@ pub(super) struct Browser {
     read_task: Option<Task<()>>,
     /// The code of the shown file, read-only.
     editor: Entity<EditorState>,
-    /// What the editor holds: the worktree, the path and the stamp it was
-    /// filled from.
-    in_editor: Option<(PathBuf, String, Stamp)>,
-    /// Markdown shows as its source rather than rendered.
-    markdown_source: bool,
+    /// What the editor holds: the read it was filled from.
+    in_editor: Option<ReadKey>,
+    /// Markdown and CSV show as their source rather than rendered.
+    source: bool,
+    /// The CSV table on screen and the read it was built from.
+    table: Option<(ReadKey, Entity<TableState<csv::CsvDelegate>>)>,
     /// Long lines wrap in the code.
     wrap: bool,
     /// The tree over the shown file.
@@ -187,7 +199,8 @@ impl Browser {
             read_task: None,
             editor,
             in_editor: None,
-            markdown_source: false,
+            source: false,
+            table: None,
             wrap: false,
             layout: cx.new(|_| ResizableState::default()),
             path_selection,
@@ -207,6 +220,7 @@ impl Browser {
         self.shown = None;
         self.read_task = None;
         self.in_editor = None;
+        self.table = None;
         self.layout = cx.new(|_| ResizableState::default());
     }
 
@@ -829,7 +843,7 @@ impl SuperGitApp {
         let path = shown.path.clone();
         let absolute = shown.worktree.join(&path);
         let read = shown.read.value().cloned();
-        let markdown = is_markdown(&path);
+        let preview = Preview::of(&path);
         let text = matches!(
             read.as_deref(),
             Some(Read {
@@ -837,7 +851,7 @@ impl SuperGitApp {
                 ..
             }) if !text.is_empty()
         );
-        let rendered = markdown && !self.browser.markdown_source;
+        let rendered = preview.is_some() && !self.browser.source;
         // The folders muted, the name in full color.
         let name_start = path.rfind('/').map_or(0, |slash| slash + 1);
         let highlights = vec![(
@@ -869,7 +883,7 @@ impl SuperGitApp {
                     highlights,
                 )),
         )
-        // Always there, so switching Markdown between rendered and
+        // Always there, so switching Markdown or CSV between rendered and
         // source moves nothing.
         .child({
             let wraps = text && !rendered;
@@ -880,7 +894,10 @@ impl SuperGitApp {
                 .disabled(!wraps)
                 .selected(wraps && self.browser.wrap)
                 .tooltip(if rendered && text {
-                    "Rendered Markdown wraps; show the source to choose"
+                    match preview {
+                        Some(Preview::Table) => "A table does not wrap; show the source to choose",
+                        _ => "Rendered Markdown wraps; show the source to choose",
+                    }
                 } else if !wraps {
                     "Only text has lines to wrap"
                 } else if self.browser.wrap {
@@ -897,9 +914,13 @@ impl SuperGitApp {
                     cx.notify();
                 }))
         })
-        .when(markdown, |bar| {
+        .when_some(preview, |bar, preview| {
+            let (rendered_tip, source_tip) = match preview {
+                Preview::Markdown => ("Show the Markdown rendered", "Show the Markdown source"),
+                Preview::Table => ("Show the CSV as a table", "Show the CSV source"),
+            };
             bar.child(
-                ButtonGroup::new("file-markdown-view")
+                ButtonGroup::new("file-preview-view")
                     .xsmall()
                     .ghost()
                     .disabled(!text)
@@ -907,16 +928,16 @@ impl SuperGitApp {
                         Button::new("file-preview")
                             .icon(IconName::Eye)
                             .selected(text && rendered)
-                            .tooltip("Show the Markdown rendered"),
+                            .tooltip(rendered_tip),
                     )
                     .child(
                         Button::new("file-source")
                             .icon(IconName::Code)
                             .selected(text && !rendered)
-                            .tooltip("Show the Markdown source"),
+                            .tooltip(source_tip),
                     )
                     .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
-                        this.browser.markdown_source = selected.first() == Some(&1);
+                        this.browser.source = selected.first() == Some(&1);
                         cx.notify();
                     })),
             )
@@ -944,7 +965,7 @@ impl SuperGitApp {
     }
 
     /// The shown file's content (or a note in its place): code in the
-    /// editor, Markdown rendered or as source.
+    /// editor, Markdown rendered and CSV as a table, or as source.
     fn render_file_content(
         &mut self,
         tree_open: bool,
@@ -967,7 +988,7 @@ impl SuperGitApp {
         let absolute = shown.worktree.join(&path);
         let read = shown.read.value().cloned();
         let error = shown.read.error().map(str::to_string);
-        let rendered = is_markdown(&path) && !self.browser.markdown_source;
+        let rendered = Preview::of(&path).is_some() && !self.browser.source;
         let stale = error.as_ref().filter(|_| read.is_some()).map(|error| {
             self.render_data_notice(
                 "The file may be out of date — showing the last read",
@@ -1004,6 +1025,11 @@ impl SuperGitApp {
                 Content::Text { text, .. } if text.is_empty() => {
                     file_note("Empty file", None, &theme)
                 }
+                Content::Text {
+                    table: Some(table), ..
+                } if rendered => {
+                    self.render_csv_table(&path, read.stamp, table.clone(), window, cx)
+                }
                 Content::Text { text, .. } if rendered => {
                     let base = absolute.parent().map(Path::to_path_buf).unwrap_or_default();
                     div()
@@ -1022,7 +1048,7 @@ impl SuperGitApp {
                         )
                         .into_any_element()
                 }
-                Content::Text { text, language } => {
+                Content::Text { text, language, .. } => {
                     self.fill_editor(&path, read.stamp, text, *language, window, cx);
                     Editor::new(&self.browser.editor)
                         .readonly(true)
@@ -1215,6 +1241,7 @@ fn file_icon(path: &str, kind: FileKind) -> IconName {
     match kind {
         FileKind::Submodule => IconName::FolderGit2,
         _ if is_markdown(path) => IconName::FileText,
+        _ if csv::is_table(path) => IconName::Sheet,
         _ => IconName::File,
     }
 }
@@ -1251,6 +1278,26 @@ fn is_markdown(path: &str) -> bool {
             .iter()
             .any(|known| extension.eq_ignore_ascii_case(known))
     })
+}
+
+/// A file shown rendered unless the bar asks for its source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preview {
+    Markdown,
+    /// CSV or TSV, as a table.
+    Table,
+}
+
+impl Preview {
+    fn of(path: &str) -> Option<Self> {
+        if is_markdown(path) {
+            Some(Self::Markdown)
+        } else if csv::is_table(path) {
+            Some(Self::Table)
+        } else {
+            None
+        }
+    }
 }
 
 /// An image in a Markdown file: a relative link is a file beside it.
@@ -1305,9 +1352,11 @@ fn read_file(file: &Path, path: &str, known: Option<Stamp>) -> Result<Option<Rea
             let text = String::from_utf8(bytes)
                 .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
             let language = crate::syntax::language_name(path, text.lines().next());
+            let table = csv::is_table(path).then(|| Arc::new(csv::Table::parse(path, &text)));
             Content::Text {
                 text: text.into(),
                 language,
+                table,
             }
         }
     };
@@ -1332,6 +1381,7 @@ mod tests {
         let Content::Text {
             text: code,
             language,
+            ..
         } = &read.content
         else {
             panic!("not text");
