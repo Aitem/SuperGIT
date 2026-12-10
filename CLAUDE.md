@@ -568,12 +568,16 @@ never commit, push or create worktrees there without asking.
   History starts on the tree alone. History loads only while it is on
   screen.
 - **Files plugin** (`app/files.rs`, `cmd-shift-e`): the worktree's files as a
-  tree (`sg_git::list_files`: tracked + untracked not ignored; in a folder
-  project `sg_git::list_folder_files` walks it, hidden files included,
-  minus what its `.gitignore`/`.ignore` files and Git's global excludes
-  ignore and nested `.git` folders; folders
+  tree (`sg_git::list_files`: tracked, untracked and ignored, `git ls-files
+  --ignored --directory`: a folder ignored whole is one entry, its path
+  ending in `/` (`FileKind::IgnoredDir`), its contents read one level at a
+  time while it is open in `browser_dirs` (opening it lists at once); in a
+  folder project `sg_git::list_folder_files` walks it, hidden files
+  included, its `.gitignore`/`.ignore` files and Git's global excludes
+  deciding what is ignored, nested `.git` folders left out; folders
   closed until opened, a `uniform_list`), searchable by path; changed
-  files carry their status letter, folders holding changes a dot. A file
+  files carry their status letter, folders holding changes a dot, ignored
+  entries a dimmed name and, where the ignoring starts, an eye-off mark. A file
   picked in it opens right of it under the file's bar (path, wrap,
   Markdown view, open, close), level with the tree's search bar; the
   bar's first button hides the tree, and the file and its bar take the
