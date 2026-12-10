@@ -1,8 +1,10 @@
 //! The Files panel (`ReviewTab::Files`, `MOD-shift-e`): the worktree's
-//! files as a folder tree — what Git tracks and the untracked files it does
-//! not ignore (`sg_git::list_files`; a folder without Git, whose only plugin
-//! this is: its files minus what its `.gitignore` files ignore,
-//! `sg_git::list_folder_files`) — searchable by path. A file picked in
+//! files as a folder tree — what Git tracks, untracked files and, dimmed
+//! and marked, what its ignore rules leave out (`sg_git::list_files`; a
+//! folder without Git, whose only plugin this is, read by its `.gitignore`
+//! files: `sg_git::list_folder_files`). A folder ignored whole is one row
+//! whose contents are listed while it is open (opening it lists them at
+//! once). Searchable by path. A file picked in
 //! it opens right of it, as a diff beside its file list (the bar's first
 //! button hides the tree), read-only: code with syntax colors and line
 //! numbers in gpui-kit's `Editor` (selection, `MOD-f` search), Markdown
@@ -51,6 +53,37 @@ struct Listing {
     files: Vec<WorktreeFile>,
     truncated: bool,
     tree: Tree,
+    /// The ignored folders listed, without the trailing `/`.
+    ignored_dirs: HashSet<String>,
+}
+
+impl Listing {
+    /// How the row of `file` shows that Git ignores it.
+    fn ignore(&self, file: &WorktreeFile) -> Ignore {
+        if !matches!(file.kind, FileKind::Ignored | FileKind::IgnoredDir) {
+            return Ignore::No;
+        }
+        let mut path = file.path.trim_end_matches('/');
+        while let Some((parent, _)) = path.rsplit_once('/') {
+            if self.ignored_dirs.contains(parent) {
+                return Ignore::Inside;
+            }
+            path = parent;
+        }
+        Ignore::Marked
+    }
+}
+
+/// Whether a row's path is one Git ignores, and whether the row says so:
+/// only where the ignoring starts, not on every row inside an ignored
+/// folder. Both draw the name dimmed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ignore {
+    No,
+    /// Inside an ignored folder.
+    Inside,
+    /// Ignored itself, in a folder that is not.
+    Marked,
 }
 
 /// The tree's rows on screen and the query they were built for; built
@@ -323,6 +356,13 @@ impl SuperGitApp {
     fn list_worktree_files(&mut self, worktree: PathBuf, cx: &mut Context<Self>) {
         let previous = self.browser.listing.value().cloned();
         let folder = self.folder.is_some();
+        // Ignored folders list their contents while open.
+        let open = self
+            .repository_view()
+            .worktrees
+            .get(&worktree)
+            .map(|view| view.browser_dirs.clone())
+            .unwrap_or_default();
         self.browser.list_task = Some(cx.spawn(async move |this, cx| {
             let dir = worktree.clone();
             let started = Instant::now();
@@ -331,9 +371,9 @@ impl SuperGitApp {
                 .background_executor()
                 .spawn(async move {
                     let listing = if folder {
-                        sg_git::list_folder_files(&dir)
+                        sg_git::list_folder_files(&dir, &open)
                     } else {
-                        sg_git::list_files(&dir)
+                        sg_git::list_files(&dir, &open)
                     }
                     .map_err(model::git_error_message)?;
                     if previous.is_some_and(|old| {
@@ -348,10 +388,17 @@ impl SuperGitApp {
                             .enumerate()
                             .map(|(ix, file)| (ix, file.path.as_str())),
                     );
+                    let ignored_dirs = listing
+                        .files
+                        .iter()
+                        .filter(|file| file.kind == FileKind::IgnoredDir)
+                        .map(|file| file.path.trim_end_matches('/').to_string())
+                        .collect();
                     Ok::<_, String>(Some(Listing {
                         files: listing.files,
                         truncated: listing.truncated,
                         tree,
+                        ignored_dirs,
                     }))
                 })
                 .await;
@@ -467,8 +514,14 @@ impl SuperGitApp {
         self.update_browser_view(cx, |view| view.browser_file = None);
     }
 
-    fn toggle_folder(&mut self, path: String, cx: &mut Context<Self>) {
+    /// Opens or closes a folder. An ignored one's contents are listed only
+    /// while it is open: the listing runs again at once.
+    fn toggle_folder(&mut self, path: String, ignored: bool, cx: &mut Context<Self>) {
         self.browser.rows = None;
+        if ignored {
+            self.browser.listed_at = None;
+            self.browser.list_task = None;
+        }
         self.update_browser_view(cx, |view| {
             if !view.browser_dirs.remove(&path) {
                 view.browser_dirs.insert(path);
@@ -746,16 +799,22 @@ impl SuperGitApp {
                     name,
                     depth,
                     collapsed,
+                    entry,
                     ..
                 } => {
                     let changed = self.browser.changed_dirs.contains(path);
+                    let ignore = entry
+                        .and_then(|entry| listing.files.get(entry))
+                        .map_or(Ignore::No, |file| listing.ignore(file));
                     let target = path.clone();
-                    let row = folder_row(ix, name, *depth, *collapsed, changed, searching, &theme)
-                        .when(!searching, |row| {
-                            row.on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_folder(target.clone(), cx)
-                            }))
-                        });
+                    let row = folder_row(
+                        ix, name, *depth, *collapsed, changed, ignore, searching, &theme,
+                    )
+                    .when(!searching, |row| {
+                        row.on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_folder(target.clone(), ignore != Ignore::No, cx)
+                        }))
+                    });
                     self.file_menu_for(row, &worktree, path, cx)
                 }
                 TreeRow::File {
@@ -768,10 +827,12 @@ impl SuperGitApp {
                     };
                     let selected = shown.as_deref() == Some(entry.path.as_str());
                     let mark = self.browser.marks.get(&entry.path).copied();
+                    let ignore = listing.ignore(entry);
                     let target = entry.path.clone();
-                    let row = file_row(ix, entry, name, *depth, selected, mark, &theme).on_click(
-                        cx.listener(move |this, _, _, cx| this.pick_file(target.clone(), cx)),
-                    );
+                    let row = file_row(ix, entry, name, *depth, selected, mark, ignore, &theme)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.pick_file(target.clone(), cx)),
+                        );
                     self.file_menu_for(row, &worktree, &entry.path, cx)
                 }
             })
@@ -1131,14 +1192,20 @@ impl SuperGitApp {
     }
 }
 
-/// A folder's row: chevron, folder, name, and a dot when it holds changes.
-/// While searching every folder is open and a click does nothing.
+/// A folder's row: chevron, folder, name, and a dot when it holds changes
+/// (an ignored one: the name dimmed, see [`ignored_mark`]). While
+/// searching every folder is open and a click does nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's facts, drawn in one place"
+)]
 fn folder_row(
     ix: usize,
     name: &str,
     depth: usize,
     collapsed: bool,
     changed: bool,
+    ignore: Ignore,
     searching: bool,
     theme: &gpui_kit::component::Theme,
 ) -> Stateful<Div> {
@@ -1174,7 +1241,21 @@ fn folder_row(
             .small()
             .text_color(muted),
         )
-        .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(ignore != Ignore::No, |name| name.text_color(muted))
+                .child(name.to_string()),
+        )
+        .when(ignore == Ignore::Marked, |row| {
+            row.child(ignored_mark(
+                ix,
+                "Git ignores this folder: its files list when it is open",
+                theme,
+            ))
+        })
         .when(changed, |row| {
             row.child(
                 div()
@@ -1190,7 +1271,12 @@ fn folder_row(
 }
 
 /// A file's row: its icon under the folders' icons, the name, and the
-/// status letter of a changed file. `selected`: the one shown.
+/// status letter of a changed file (an ignored one: the name dimmed, see
+/// [`ignored_mark`]). `selected`: the one shown.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one row's facts, drawn in one place"
+)]
 fn file_row(
     ix: usize,
     file: &WorktreeFile,
@@ -1198,6 +1284,7 @@ fn file_row(
     depth: usize,
     selected: bool,
     mark: Option<FileState>,
+    ignore: Ignore,
     theme: &gpui_kit::component::Theme,
 ) -> Stateful<Div> {
     h_flex()
@@ -1224,7 +1311,19 @@ fn file_row(
                 .small()
                 .text_color(theme.muted_foreground),
         )
-        .child(div().flex_1().min_w_0().truncate().child(name.to_string()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .when(ignore != Ignore::No, |name| {
+                    name.text_color(theme.muted_foreground)
+                })
+                .child(name.to_string()),
+        )
+        .when(ignore == Ignore::Marked, |row| {
+            row.child(ignored_mark(ix, "Git ignores this file", theme))
+        })
         .when_some(mark, |row, state| {
             row.child(
                 div()
@@ -1235,6 +1334,25 @@ fn file_row(
                     .child(state.letter()),
             )
         })
+}
+
+/// The mark at the end of a row Git ignores (where the ignoring starts),
+/// besides its dimmed name: color is not the only sign.
+fn ignored_mark(
+    ix: usize,
+    tip: &'static str,
+    theme: &gpui_kit::component::Theme,
+) -> impl IntoElement {
+    div()
+        .id(("files-row-ignored", ix))
+        .flex_none()
+        .child(
+            Icon::new(IconName::EyeOff)
+                .small()
+                .text_color(theme.muted_foreground),
+        )
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .tooltip_show_delay(crate::TOOLTIP_DELAY)
 }
 
 fn file_icon(path: &str, kind: FileKind) -> IconName {
@@ -1369,7 +1487,31 @@ mod tests {
 
     use gpui_kit::{ImageSource, Resource, SharedUri};
 
-    use super::{Content, format_size, markdown_image, read_file};
+    use super::{Content, Ignore, Listing, format_size, markdown_image, read_file};
+    use crate::file_tree::Tree;
+    use sg_git::{FileKind, WorktreeFile};
+
+    #[test]
+    fn only_where_the_ignoring_starts_is_marked() {
+        let file = |path: &str, kind| WorktreeFile {
+            path: path.into(),
+            kind,
+        };
+        let listing = Listing {
+            files: Vec::new(),
+            truncated: false,
+            tree: Tree::default(),
+            ignored_dirs: ["target", "target/debug"].map(String::from).into(),
+        };
+        let ignore = |path, kind| listing.ignore(&file(path, kind));
+        assert!(ignore("src/main.rs", FileKind::Tracked) == Ignore::No);
+        assert!(ignore("notes.txt", FileKind::Untracked) == Ignore::No);
+        assert!(ignore("build.log", FileKind::Ignored) == Ignore::Marked);
+        assert!(ignore("src/.env", FileKind::Ignored) == Ignore::Marked);
+        assert!(ignore("target/", FileKind::IgnoredDir) == Ignore::Marked);
+        assert!(ignore("target/debug/", FileKind::IgnoredDir) == Ignore::Inside);
+        assert!(ignore("target/debug/app", FileKind::Ignored) == Ignore::Inside);
+    }
 
     #[test]
     fn reads_text_binary_and_unchanged_files() {

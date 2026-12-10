@@ -230,6 +230,8 @@ mod tests {
             IconName::FileText,
             IconName::Eye,
             IconName::ExternalLink,
+            // A file or folder Git ignores, in the Files panel's tree.
+            IconName::EyeOff,
         ] {
             let path = icon.path();
             assert!(

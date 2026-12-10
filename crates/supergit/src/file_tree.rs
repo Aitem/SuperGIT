@@ -3,7 +3,9 @@
 //! files, and a chain of folders that only hold one folder each is
 //! compacted into a single row (`crates/app/src`), the way code editors
 //! show them. A changed path that also holds changed files — a submodule
-//! with its own changes — is one folder row carrying the entry.
+//! with its own changes — is one folder row carrying the entry, as is a
+//! path ending in `/` (a folder listed as itself, its contents maybe not:
+//! an ignored one).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -87,7 +89,8 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// The tree of `files` (index, repository-relative path).
+    /// The tree of `files` (index, repository-relative path; one ending
+    /// in `/` is a folder's own entry).
     pub fn new<'a>(files: impl IntoIterator<Item = (usize, &'a str)>) -> Self {
         let mut root = Node::default();
         for (ix, path) in files {
@@ -99,7 +102,11 @@ impl Tree {
             for part in parts {
                 node = node.dirs.entry(part.to_string()).or_default();
             }
-            node.files.push((name.to_string(), ix));
+            if path.ends_with('/') {
+                node.dirs.entry(name.to_string()).or_default().entry = Some(ix);
+            } else {
+                node.files.push((name.to_string(), ix));
+            }
         }
         root.fold_entries();
         Self { root }
@@ -290,6 +297,33 @@ mod tests {
         assert_eq!(
             rows([(0, "vendor/lib")], &HashSet::new()),
             vec![dir("vendor", "vendor", 0, false, 1), file(0, "lib", 1)]
+        );
+    }
+
+    #[test]
+    fn a_path_ending_in_a_slash_is_a_folder_with_or_without_contents() {
+        let paths = [
+            (0, "target/"),
+            (1, "target/debug/"),
+            (2, "target/CACHEDIR.TAG"),
+            (3, "main.rs"),
+        ];
+        let entry = |path: &str, depth, collapsed, files, entry| TreeRow::Dir {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            depth,
+            collapsed,
+            files,
+            entry: Some(entry),
+        };
+        assert_eq!(
+            rows(paths, &HashSet::new()),
+            vec![
+                entry("target", 0, false, 2, 0),
+                entry("target/debug", 1, false, 0, 1),
+                file(2, "CACHEDIR.TAG", 1),
+                file(3, "main.rs", 0),
+            ]
         );
     }
 
