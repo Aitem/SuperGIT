@@ -56,7 +56,15 @@ const CELL_PADDING: f32 = 20.;
 /// The space left and right of a cell's text. The cells draw it
 /// themselves (their columns have none), so a cell's whole area takes
 /// the pointer and shows it picked.
-const CELL_INSET: Pixels = px(6.);
+fn cell_inset() -> Pixels {
+    px(6.)
+}
+
+/// The table's rows: gpui-component's small ones (30px), at the app's
+/// zoom. A custom size sets no text size: the cells set it.
+fn table_size() -> gpui_kit::component::Size {
+    gpui_kit::component::Size::Size(px(30.))
+}
 /// Room a header keeps beside its name for the sort arrow and the gap
 /// before it.
 const SORT_ROOM: f32 = 16.;
@@ -664,7 +672,7 @@ impl CsvDelegate {
 
     /// A column whose text is `content` wide, in whole pixels.
     fn whole(content: f32) -> Pixels {
-        px((content + CELL_PADDING).round())
+        px(content + CELL_PADDING).round()
     }
 
     /// The width file column `col`'s text takes, at most `max_chars`
@@ -752,7 +760,12 @@ fn resort(state: &mut TableState<CsvDelegate>, cx: &mut Context<TableState<CsvDe
 
 /// A cell's place: its whole area, the text inset from the sides.
 fn cell_box() -> Div {
-    div().size_full().px(CELL_INSET).flex().items_center()
+    div()
+        .size_full()
+        .px(cell_inset())
+        .flex()
+        .items_center()
+        .text_sm()
 }
 
 impl TableDelegate for CsvDelegate {
@@ -804,7 +817,7 @@ impl TableDelegate for CsvDelegate {
             .checked_sub(1)
             .filter(|col| *col < self.table.chars.len())?;
         // The cells' inset is theirs, not the column's padding.
-        Some(px(self.content_width(col, usize::MAX)) + CELL_INSET * 2.)
+        Some(px(self.content_width(col, usize::MAX)) + cell_inset() * 2.)
     }
 
     fn render_th(
@@ -849,7 +862,7 @@ impl TableDelegate for CsvDelegate {
             .flex_1()
             // The table keeps room for a sort icon right of a header that
             // has its own padding; there is none.
-            .mr(-CELL_INSET)
+            .mr(-table_size().table_cell_padding().right)
             .gap_1()
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
@@ -1047,7 +1060,7 @@ impl SuperGitApp {
                 DataTable::new(&state)
                     .stripe(true)
                     .bordered(false)
-                    .small()
+                    .with_size(table_size())
                     .accessibility_label(SharedString::from(path.to_string())),
             )
             .into_any_element()

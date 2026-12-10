@@ -104,7 +104,9 @@ impl SuperGitApp {
         );
         let next = arrow("next", IconName::ChevronDown, neighbors.next, "last", cx);
         header_row(&theme)
-            .when(window_buttons, |row| row.pl(px(WINDOW_BUTTONS_INSET)))
+            .when(window_buttons, |row| {
+                row.pl(gpui_kit::px(WINDOW_BUTTONS_INSET))
+            })
             .child(
                 square_button(
                     SharedString::from(format!("{id}-back")),

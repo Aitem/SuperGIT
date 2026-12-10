@@ -56,6 +56,8 @@ use sg_git::{
 use sg_github::{PrState, PullRequest};
 
 use crate::agent_context::{self, Attachment};
+// Layout lengths scale with the app's zoom; `gpui_kit::px` where they must
+// not (window geometry, the native window buttons, synthetic events).
 use crate::attention::Kind;
 use crate::avatars;
 use crate::chat::{ChatEvent, ChatSession};
@@ -70,6 +72,7 @@ use crate::switcher::{self, Destination, Entry};
 use crate::workspace::{
     self, RepositoryView, ReviewPosition, ReviewTab, WindowRect, WorktreeGroup,
 };
+use crate::zoom::{self, px};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Network requests run independently so they cannot delay local refreshes.
@@ -626,6 +629,8 @@ impl SuperGitApp {
             this.focus_handle.focus(window, cx);
         });
         this._subscriptions.push(focus_lost);
+        let zoomed = cx.observe_global::<zoom::Zoom>(|this, cx| this.zoom_changed(cx));
+        this._subscriptions.push(zoomed);
         this.detect_difftastic(cx);
         this.focus_handle.focus(window, cx);
         this.start_polling(cx);
@@ -645,7 +650,7 @@ impl SuperGitApp {
                 .read(cx)
                 .sizes()
                 .get(1)
-                .map(|v| v.as_f32())
+                .map(|v| zoom::units(*v))
                 .unwrap_or(self.repository_view().review_width)
                 .clamp(REVIEW_MIN, review_max)
         } else {
@@ -663,7 +668,7 @@ impl SuperGitApp {
         } else {
             0.
         };
-        window.viewport_size().width.as_f32() - self.sidebar_width(cx) - rail
+        zoom::units(window.viewport_size().width) - self.sidebar_width(cx) - rail
     }
 
     /// The review panel is on screen: right of the conversation, or in its
@@ -1078,7 +1083,12 @@ impl SuperGitApp {
         } else {
             0
         };
-        let Some(width) = state.read(cx).sizes().get(ix).map(|width| width.as_f32()) else {
+        let Some(width) = state
+            .read(cx)
+            .sizes()
+            .get(ix)
+            .map(|width| zoom::units(*width))
+        else {
             return;
         };
         let Some(view) = self.repository_view_mut() else {
@@ -1671,6 +1681,7 @@ impl SuperGitApp {
         };
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
+            let px = gpui_kit::px;
             let (from, to) = (point(px(x1), px(y1)), point(px(x2), px(y2)));
             let middle = point((from.x + to.x) / 2., (from.y + to.y) / 2.);
             let move_to = |position, pressed_button| {
@@ -1759,7 +1770,7 @@ impl SuperGitApp {
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             for (x, y, dy, count) in runs {
-                let position = point(px(x), px(y));
+                let position = point(gpui_kit::px(x), gpui_kit::px(y));
                 let _ = window.update(cx, |_, window, cx| {
                     window.draw(cx).clear(cx);
                     window.dispatch_event(
@@ -1777,7 +1788,10 @@ impl SuperGitApp {
                         window.dispatch_event(
                             PlatformInput::Scroll(ScrollEvent {
                                 position,
-                                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                                delta: ScrollDelta::Pixels(point(
+                                    gpui_kit::px(0.),
+                                    gpui_kit::px(dy),
+                                )),
                                 ..Default::default()
                             }),
                             cx,
@@ -2252,6 +2266,25 @@ impl SuperGitApp {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// The app's zoom changed (`zoom.rs`). Split panels keep their sizes in
+    /// the window's points: they take their saved sizes again, at the new
+    /// zoom.
+    fn zoom_changed(&mut self, cx: &mut Context<Self>) {
+        for layout in [
+            &mut self.sidebar_layout,
+            &mut self.review_layout,
+            &mut self.changes_layout,
+            &mut self.history_layout,
+            &mut self.commit_files_layout,
+            &mut self.pulls.files_layout,
+        ] {
+            *layout = cx.new(|_| ResizableState::default());
+        }
+        self.terminal_panel.reset_layout(cx);
+        self.browser.rezoom(cx);
+        self.flash(format!("Zoom {}%", zoom::percent()), false, cx);
     }
 
     fn flash(&mut self, message: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
@@ -3398,7 +3431,9 @@ impl SuperGitApp {
         let theme = cx.theme();
         header_row(theme)
             .px_4()
-            .when(window_buttons, |row| row.pl(px(WINDOW_BUTTONS_INSET)))
+            .when(window_buttons, |row| {
+                row.pl(gpui_kit::px(WINDOW_BUTTONS_INSET))
+            })
             .child(
                 div()
                     .min_w_0()
@@ -3455,7 +3490,8 @@ impl SuperGitApp {
                     return tree;
                 }
                 // The commit pane keeps at least 160px.
-                let max = (window.viewport_size().height.as_f32() - RAIL_WIDTH - 200.).max(120.);
+                let max =
+                    (zoom::units(window.viewport_size().height) - RAIL_WIDTH - 200.).max(120.);
                 let commit = self.render_commit_pane(width, cx);
                 v_resizable("history-layout")
                     .with_state(&self.history_layout)
@@ -3591,7 +3627,9 @@ impl SuperGitApp {
 
         header_row(theme)
             .px_4()
-            .when(window_buttons, |row| row.pl(px(WINDOW_BUTTONS_INSET)))
+            .when(window_buttons, |row| {
+                row.pl(gpui_kit::px(WINDOW_BUTTONS_INSET))
+            })
             .gap_4()
             .child(
                 h_flex()
@@ -5478,7 +5516,8 @@ impl SuperGitApp {
             let review = if self.review_shown() { REVIEW_MIN } else { 0. };
             chat + review + RAIL_WIDTH
         };
-        let max = (window.viewport_size().width.as_f32() - rest).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let max =
+            (zoom::units(window.viewport_size().width) - rest).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         div()
             .flex_1()
             .min_h_0()
@@ -5890,9 +5929,14 @@ fn square_button(id: impl Into<ElementId>, icon: IconName) -> Button {
         .flex_none()
 }
 
-/// The window buttons' place (macOS): centred in the 48px header row.
+/// The window buttons' place (macOS): centred in the header row, which
+/// grows with the zoom while the buttons (AppKit's) keep their size.
 pub(crate) fn window_buttons_home() -> Point<Pixels> {
-    point(px(12.), px(17.))
+    const BUTTON: f32 = 14.;
+    point(
+        gpui_kit::px(12.),
+        (px(RAIL_WIDTH) - gpui_kit::px(BUTTON)) / 2.,
+    )
 }
 
 /// Where a rail's labels open: away from the window's edge it hugs.
@@ -5934,7 +5978,9 @@ fn rail_label(
                 .map(|label| match side {
                     LabelSide::Left => label.pr_1p5(),
                     LabelSide::Right => label.pl_1p5(),
-                    LabelSide::RightPastWindowButtons => label.pl(px(WINDOW_BUTTONS_INSET)),
+                    LabelSide::RightPastWindowButtons => {
+                        label.pl(gpui_kit::px(WINDOW_BUTTONS_INSET))
+                    }
                 })
                 .child(
                     div()

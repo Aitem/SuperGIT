@@ -66,6 +66,7 @@ pub(crate) fn open(
             return Some(handle);
         }
     }
+    let px = gpui_kit::px; // the window's size, in points: not zoomed
     let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
     let options = WindowOptions {
         focus,

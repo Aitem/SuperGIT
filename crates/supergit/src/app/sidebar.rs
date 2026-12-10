@@ -177,7 +177,7 @@ impl SuperGitApp {
                 .read(cx)
                 .sizes()
                 .first()
-                .map(|width| width.as_f32())
+                .map(|width| zoom::units(*width))
                 .unwrap_or(self.persisted.projects.sidebar_width)
                 .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
         }
@@ -188,7 +188,12 @@ impl SuperGitApp {
         state: &Entity<ResizableState>,
         cx: &mut Context<Self>,
     ) {
-        let Some(width) = state.read(cx).sizes().first().map(|width| width.as_f32()) else {
+        let Some(width) = state
+            .read(cx)
+            .sizes()
+            .first()
+            .map(|width| zoom::units(*width))
+        else {
             return;
         };
         self.persisted.projects.sidebar_width = width;
@@ -309,11 +314,11 @@ impl SuperGitApp {
         let header = h_flex()
             .h(px(RAIL_WIDTH))
             .flex_none()
-            .pl(px(if window_buttons_shown(window) {
-                WINDOW_BUTTONS_INSET
+            .pl(if window_buttons_shown(window) {
+                gpui_kit::px(WINDOW_BUTTONS_INSET)
             } else {
-                12.
-            }))
+                px(12.)
+            })
             .border_b_1()
             .border_color(theme.sidebar_border)
             .child(name)

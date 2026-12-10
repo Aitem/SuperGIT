@@ -77,6 +77,7 @@ fn apply(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
         let dark = theme.mode.is_dark();
         readable_status_colors(&mut theme.colors, dark);
     });
+    crate::zoom::apply(cx);
 }
 
 /// Status colors readable as text and on filled buttons (WCAG AA, 4.5:1).
