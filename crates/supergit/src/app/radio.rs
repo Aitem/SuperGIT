@@ -962,7 +962,7 @@ fn radio_playlist(
     {
         scroll.scroll_to_item(row);
     }
-    let height = (window.viewport_size().height.as_f32() - 240.).clamp(160., 480.);
+    let height = (zoom::units(window.viewport_size().height) - 240.).clamp(160., 480.);
     v_flex()
         .w(px(PLAYLIST_WIDTH))
         .child(bar)

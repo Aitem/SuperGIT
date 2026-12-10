@@ -31,6 +31,7 @@ mod syntax;
 mod terminal;
 mod updates;
 mod workspace;
+mod zoom;
 
 use std::path::PathBuf;
 
@@ -218,6 +219,7 @@ fn main() -> Result<()> {
             .with_show_delay(TOOLTIP_DELAY)
             .install(cx);
         appearance::init(cx);
+        zoom::init(cx);
         chat::init(cx);
         terminal::init(cx);
         let mut notifications = notifications::init(cx);
@@ -232,6 +234,13 @@ fn main() -> Result<()> {
             KeyBinding::new(shortcut!("j"), app::ToggleTerminal, None),
             KeyBinding::new(shortcut!("shift-h"), app::ToggleHistory, None),
             KeyBinding::new(shortcut!("shift-e"), app::ToggleFiles, None),
+            // The whole app's zoom; inside a terminal these keys size its
+            // text (`bind_terminal_keys`). `=` is `+` without Shift; the
+            // last binding is the one menus show.
+            KeyBinding::new(shortcut!("="), zoom::ZoomIn, None),
+            KeyBinding::new(shortcut!("+"), zoom::ZoomIn, None),
+            KeyBinding::new(shortcut!("-"), zoom::ZoomOut, None),
+            KeyBinding::new(shortcut!("0"), zoom::ActualSize, None),
             // A CSV table in the Files plugin: copy its picked cells, pick all.
             KeyBinding::new(
                 shortcut!("c"),
@@ -470,6 +479,10 @@ pub(crate) fn set_app_menus(cx: &mut App) {
                     MenuItem::action("Previous Track", app::RadioPreviousTrack),
                 ])),
                 MenuItem::submenu(Menu::new("Appearance").items(appearance::menu_items(cx))),
+                MenuItem::separator(),
+                MenuItem::action("Actual Size", zoom::ActualSize),
+                MenuItem::action("Zoom In", zoom::ZoomIn),
+                MenuItem::action("Zoom Out", zoom::ZoomOut),
             ]),
             Menu::new("Worktree").items([
                 MenuItem::action("Toggle Keep Active", app::ToggleKeepWorktree),

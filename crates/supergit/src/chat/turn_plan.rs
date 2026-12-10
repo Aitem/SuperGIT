@@ -2,6 +2,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+use crate::zoom::px;
 use sg_agents::chat::{PlanStepStatus, TurnPlan};
 
 pub(super) fn render(plan: &TurnPlan, theme: &Theme) -> AnyElement {

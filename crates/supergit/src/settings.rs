@@ -116,6 +116,9 @@ pub struct Settings {
     /// The embedded terminal's font size in points, picked with `cmd-+` /
     /// `cmd--`; none: Ghostty's (`cmd-0`).
     pub terminal_font_size: Option<f32>,
+    /// The whole app's zoom, picked with `cmd-+` / `cmd--` (1 = actual
+    /// size); none: actual size (`cmd-0`).
+    pub zoom: Option<f32>,
     /// The template of the text added to every agent's system prompt
     /// (`initial_prompt`); none: the default, empty: no text.
     pub initial_prompt: Option<String>,

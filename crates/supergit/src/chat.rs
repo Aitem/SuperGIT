@@ -31,6 +31,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+// Layout lengths scale with the app's zoom.
+use crate::zoom::px;
 use serde_json::Value;
 use sg_agents::Provider;
 use sg_agents::chat::{

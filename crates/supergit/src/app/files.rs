@@ -257,6 +257,15 @@ impl Browser {
         self.layout = cx.new(|_| ResizableState::default());
     }
 
+    /// The zoom changed: the split takes its saved width at the new zoom
+    /// (its state keeps the window's points), a table its columns' widths.
+    pub(super) fn rezoom(&mut self, cx: &mut App) {
+        self.layout = cx.new(|_| ResizableState::default());
+        if let Some((_, table)) = &self.table {
+            table.update(cx, |state, cx| state.refresh(cx));
+        }
+    }
+
     /// Refresh: list and read again at once.
     pub(super) fn invalidate(&mut self) {
         self.listed_at = None;
@@ -1112,6 +1121,8 @@ impl SuperGitApp {
                 Content::Text { text, language, .. } => {
                     self.fill_editor(&path, read.stamp, text, *language, window, cx);
                     Editor::new(&self.browser.editor)
+                        // The theme's code size, zoomed as the rest.
+                        .text_size(px(cx.theme().mono_font_size.as_f32()))
                         .readonly(true)
                         .bordered(false)
                         .h_full()

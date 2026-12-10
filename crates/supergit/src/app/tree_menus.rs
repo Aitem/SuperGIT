@@ -634,8 +634,12 @@ impl SuperGitApp {
             .filter_map(|value| value.trim().parse().ok())
             .collect();
         let (at, item) = match coords[..] {
-            [x, y] => (point(px(x), px(y)), None),
-            [x, y, mx, my] => (point(px(x), px(y)), Some(point(px(mx), px(my)))),
+            // Window points, as the mouse's: not zoomed.
+            [x, y] => (point(gpui_kit::px(x), gpui_kit::px(y)), None),
+            [x, y, mx, my] => (
+                point(gpui_kit::px(x), gpui_kit::px(y)),
+                Some(point(gpui_kit::px(mx), gpui_kit::px(my))),
+            ),
             _ => return,
         };
         // SAFETY: isolated screenshot builds only, on the main thread.

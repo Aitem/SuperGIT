@@ -527,6 +527,21 @@ never commit, push or create worktrees there without asking.
   "Copied"), in markdown `Clipboard` via `code_block_actions` (as the
   chat's code blocks). Tooltips cannot be selected: never let such text
   live only in a tooltip.
+- **Zoom** (`zoom.rs`): View ▸ Actual Size / Zoom In / Zoom Out
+  (`MOD-0`, `MOD-+`, `MOD--`; inside a terminal those keys size its
+  text instead), saved as `settings.json` `zoom`. GPUI has no window
+  zoom: the theme's `font_size` (the rem) scales gpui-kit's components
+  and all rem-sized text, and the app's own lengths are layout units
+  through `crate::zoom::px`, imported over `gpui_kit::px` in `app.rs`,
+  `chat.rs` and a few modules beside them (submodules inherit it).
+  Lengths the window measures (viewport, split panel sizes) come back
+  through `zoom::units`; saved panel sizes are layout units. Window
+  geometry, synthetic mouse events, hairlines and the native window
+  buttons' inset stay `gpui_kit::px`. A zoom change rebuilds the split
+  panels' states (they keep points) and refreshes a CSV table's columns.
+  Screenshot checks: `{"zoom":1.25}` in the profile's `settings.json`,
+  or `SUPERGIT_DEBUG_ZOOM=in,in` (also `out`, `reset`) to zoom while
+  running.
 - **Icons**: gpui-kit embeds only its default icon set; any other
   `IconName` (lucide) draws nothing until it is listed in
   `icons::ExtraIcons` (and in the `icons_used_by_the_app_are_embedded`
