@@ -25,6 +25,7 @@ mod settings;
 mod shell_env;
 mod single_instance;
 mod sound;
+mod sticky;
 mod submodules;
 mod switcher;
 mod syntax;

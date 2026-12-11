@@ -660,6 +660,9 @@ never commit, push or create worktrees there without asking.
   linked worktrees' status dots under its first letter, then each
   worktree's type icon (a branch, a house for `main`/`master`) with its
   conversations' marks under it.
+  A project scrolled past keeps its row pinned at the tree's top
+  (`sticky::pinned_child` on the tree's `ScrollHandle`; GPUI has no
+  `position: sticky`), until the next project's row pushes it away.
 - **Worktree groups** (`app/sidebar/groups.rs`, `workspace/groups.rs`):
   the user's groups of a project's worktrees ("Review pending"), saved
   per repository (`RepositoryView::groups`: id, name, folded, worktree
@@ -796,6 +799,13 @@ never commit, push or create worktrees there without asking.
   data, not from the rows on screen. Screenshot checks: write
   `{"diff_layout":"split","difftastic":true}` to
   `$SUPERGIT_STATE_DIR/settings.json`.
+  The file at a diff's top keeps its header pinned (`sticky.rs`), pushed
+  up by the next one: difftastic's from its own list; the line diff
+  (gpui-component's `Diff` keeps its list private) from a probe in each
+  header's prefix slot and, between headers, the wheel turns since
+  (`DiffPin`; the copy is `app/pinned_header.rs`). What moves the diff
+  otherwise (scrollbar, keys, a dragged selection) leaves no header
+  pinned until one is in sight: never a wrong file.
 - **Submodules**: every patch is `git diff` with `PATCH_OPTIONS`
   (`--submodule=short`, explicit `a/` `b/` prefixes — user config must not
   change the format), then `sg_git::inline_submodules` finds the
