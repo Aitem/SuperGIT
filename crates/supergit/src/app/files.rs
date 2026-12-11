@@ -16,8 +16,13 @@
 //! again at every poll, so an agent's edits show up (the code keeps its
 //! scroll). Per worktree, the open folders and the shown file are saved
 //! (`WorktreeView::browser_dirs`, `browser_file`).
+//!
+//! In a repository the file's bar also offers blame (who last changed each
+//! line, in a column beside the code) and its versions, stepped through
+//! like Emacs' git-timemachine (`files/versions.rs`).
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Editor, EditorState};
@@ -29,9 +34,11 @@ use super::*;
 use crate::file_tree::Tree;
 
 mod csv;
+mod versions;
 
 pub(crate) use csv::{CopyTableSelection, SelectAllCells, TABLE_KEY_CONTEXT};
 use gpui_kit::component::table::TableState;
+pub(crate) use versions::{NewerFileVersion, OlderFileVersion, ToggleBlame, ToggleFileVersions};
 
 /// Larger files are not shown: the editor handles about 50k lines.
 const MAX_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
@@ -95,8 +102,16 @@ struct Rows {
     matched: Option<usize>,
 }
 
-/// A file as read: its worktree, its path there and its stamp.
-type ReadKey = (PathBuf, String, Stamp);
+/// A file as read: its worktree, its path there and which read.
+type ReadKey = (PathBuf, String, ReadId);
+
+/// Which read of a file: the working tree's (its stamp on disk) or a
+/// commit's (its id).
+#[derive(Clone, PartialEq, Eq)]
+enum ReadId {
+    Disk(Stamp),
+    Commit(String),
+}
 
 /// A file's size and modification time as read: another stamp on disk
 /// means it changed.
@@ -172,12 +187,29 @@ pub(super) struct Browser {
     source: bool,
     /// The CSV table on screen and the read it was built from.
     table: Option<(ReadKey, Entity<TableState<csv::CsvDelegate>>)>,
-    /// Long lines wrap in the code.
+    /// Long lines wrap in the code (not beside blame).
     wrap: bool,
+    /// Whether the editor wraps now.
+    editor_wrap: bool,
     /// The tree over the shown file.
     layout: Entity<ResizableState>,
     /// The shown file's path in its bar: selectable, `cmd-c`.
     path_selection: gpui_kit::base::TextSelectionHandle,
+    /// Who last changed each line, in a column beside the code.
+    blame_on: bool,
+    blame: Option<versions::BlameState>,
+    /// The file's versions, stepped through in a bar under the file's.
+    versions_on: bool,
+    versions: Option<versions::Versions>,
+    versions_picker_open: bool,
+    versions_scroll: UniformListScrollHandle,
+    /// The picker was opened: its list scrolls to the version shown once.
+    versions_scroll_to_current: Rc<std::cell::Cell<bool>>,
+    /// The shown version's commit id in its bar: selectable.
+    sha_selection: gpui_kit::base::TextSelectionHandle,
+    /// The shown file differs from its last commit (as the last render
+    /// saw it): the working tree's version is a step of its own.
+    shown_dirty: bool,
     _subscription: Subscription,
 }
 
@@ -207,13 +239,16 @@ impl Browser {
         });
         let editor = cx.new(|cx| EditorState::new(window, cx).folding(false));
         let path_selection = gpui_kit::base::TextSelectionHandle::new("", cx);
-        path_selection.focus_with(
-            {
-                let focus = focus.clone();
-                move |window, cx| window.focus(&focus, cx)
-            },
-            cx,
-        );
+        let sha_selection = gpui_kit::base::TextSelectionHandle::new("", cx);
+        for handle in [&path_selection, &sha_selection] {
+            handle.focus_with(
+                {
+                    let focus = focus.clone();
+                    move |window, cx| window.focus(&focus, cx)
+                },
+                cx,
+            );
+        }
         Self {
             search,
             listing: LoadState::Loading,
@@ -235,8 +270,18 @@ impl Browser {
             source: false,
             table: None,
             wrap: false,
+            editor_wrap: false,
             layout: cx.new(|_| ResizableState::default()),
             path_selection,
+            blame_on: false,
+            blame: None,
+            versions_on: false,
+            versions: None,
+            versions_picker_open: false,
+            versions_scroll: UniformListScrollHandle::new(),
+            versions_scroll_to_current: Rc::default(),
+            sha_selection,
+            shown_dirty: false,
             _subscription: subscription,
         }
     }
@@ -254,6 +299,9 @@ impl Browser {
         self.read_task = None;
         self.in_editor = None;
         self.table = None;
+        self.blame = None;
+        self.versions = None;
+        self.versions_picker_open = false;
         self.layout = cx.new(|_| ResizableState::default());
     }
 
@@ -266,11 +314,14 @@ impl Browser {
         }
     }
 
-    /// Refresh: list and read again at once.
+    /// Refresh: list and read again at once (the file's history too).
     pub(super) fn invalidate(&mut self) {
         self.listed_at = None;
         if let Some(shown) = &mut self.shown {
             shown.checked_at = None;
+        }
+        if let Some(versions) = &mut self.versions {
+            versions.invalidate();
         }
     }
 }
@@ -647,13 +698,21 @@ impl SuperGitApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_files(cx);
+        self.ensure_versions(info, cx);
         let tree_open = self.repository_view().files_tree_open;
+        let file_width = if tree_open {
+            width - self.repository_view().files_width
+        } else {
+            width
+        };
         let bar = self.render_file_bar(tree_open, cx);
-        let content = self.render_file_content(tree_open, window, cx);
+        let versions = self.render_versions_bar(cx);
+        let content = self.render_file_content(tree_open, file_width, window, cx);
         let file = v_flex()
             .size_full()
             .min_w_0()
             .child(bar)
+            .children(versions)
             .child(div().flex_1().min_h_0().min_w_0().child(elastic(content)))
             .into_any_element();
         if tree_open {
@@ -892,7 +951,7 @@ impl SuperGitApp {
 
     /// The bar over the file, right of the tree and as tall as its search
     /// bar: the tree's toggle, then the shown file's path, view options,
-    /// open and close.
+    /// blame and versions (in a repository), open and close.
     fn render_file_bar(&self, tree_open: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let toggle = Button::new("files-tree-toggle")
@@ -912,7 +971,7 @@ impl SuperGitApp {
         };
         let path = shown.path.clone();
         let absolute = shown.worktree.join(&path);
-        let read = shown.read.value().cloned();
+        let read = self.shown_read().read;
         let preview = Preview::of(&path);
         let text = matches!(
             read.as_deref(),
@@ -921,7 +980,12 @@ impl SuperGitApp {
                 ..
             }) if !text.is_empty()
         );
-        let rendered = preview.is_some() && !self.browser.source;
+        let blame = self.blame_shown(read.as_deref());
+        let rendered = preview.is_some() && !self.browser.source && !blame;
+        let history = self
+            .folder
+            .is_none()
+            .then(|| self.render_history_toggles(read.as_deref(), cx));
         // The folders muted, the name in full color.
         let name_start = path.rfind('/').map_or(0, |slash| slash + 1);
         let highlights = vec![(
@@ -956,7 +1020,7 @@ impl SuperGitApp {
         // Always there, so switching Markdown or CSV between rendered and
         // source moves nothing.
         .child({
-            let wraps = text && !rendered;
+            let wraps = text && !rendered && !blame;
             Button::new("file-wrap")
                 .icon(IconName::TextWrap)
                 .xsmall()
@@ -968,6 +1032,8 @@ impl SuperGitApp {
                         Some(Preview::Table) => "A table does not wrap; show the source to choose",
                         _ => "Rendered Markdown wraps; show the source to choose",
                     }
+                } else if blame && text {
+                    "Blame shows lines unwrapped, level with its column"
                 } else if !wraps {
                     "Only text has lines to wrap"
                 } else if self.browser.wrap {
@@ -975,12 +1041,8 @@ impl SuperGitApp {
                 } else {
                     "Wrap long lines"
                 })
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(cx.listener(|this, _, _, cx| {
                     this.browser.wrap = !this.browser.wrap;
-                    let wrap = this.browser.wrap;
-                    this.browser
-                        .editor
-                        .update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
                     cx.notify();
                 }))
         })
@@ -989,11 +1051,16 @@ impl SuperGitApp {
                 Preview::Markdown => ("Show the Markdown rendered", "Show the Markdown source"),
                 Preview::Table => ("Show the CSV as a table", "Show the CSV source"),
             };
+            let (rendered_tip, source_tip) = if blame {
+                ("Blame shows the source", "Blame shows the source")
+            } else {
+                (rendered_tip, source_tip)
+            };
             bar.child(
                 ButtonGroup::new("file-preview-view")
                     .xsmall()
                     .ghost()
-                    .disabled(!text)
+                    .disabled(!text || blame)
                     .child(
                         Button::new("file-preview")
                             .icon(IconName::Eye)
@@ -1012,6 +1079,7 @@ impl SuperGitApp {
                     })),
             )
         })
+        .when_some(history, |bar, toggles| bar.children(toggles))
         .child(
             Button::new("file-open-editor")
                 .icon(IconName::ExternalLink)
@@ -1035,10 +1103,12 @@ impl SuperGitApp {
     }
 
     /// The shown file's content (or a note in its place): code in the
-    /// editor, Markdown rendered and CSV as a table, or as source.
+    /// editor (with its blame beside it), Markdown rendered and CSV as a
+    /// table, or as source; the working tree's file or the version picked.
     fn render_file_content(
         &mut self,
         tree_open: bool,
+        file_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1054,25 +1124,33 @@ impl SuperGitApp {
                 &theme,
             );
         };
+        let worktree = shown.worktree.clone();
         let path = shown.path.clone();
-        let absolute = shown.worktree.join(&path);
-        let read = shown.read.value().cloned();
-        let error = shown.read.error().map(str::to_string);
-        let rendered = Preview::of(&path).is_some() && !self.browser.source;
+        let absolute = worktree.join(&path);
+        let shown_read = self.shown_read();
+        let id = shown_read.id();
+        let versions::ShownRead {
+            read,
+            error,
+            commit,
+        } = shown_read;
+        let version = commit.is_some();
+        let blame = self.blame_shown(read.as_deref());
+        let rendered = Preview::of(&path).is_some() && !self.browser.source && !blame;
         let stale = error.as_ref().filter(|_| read.is_some()).map(|error| {
             self.render_data_notice(
-                "The file may be out of date — showing the last read",
+                if version {
+                    "This version may be out of date — showing the last read"
+                } else {
+                    "The file may be out of date — showing the last read"
+                },
                 Some(error),
                 false,
                 cx,
             )
         });
-        let body = match read {
-            None => match error {
-                Some(error) => self.render_data_notice("File unavailable", Some(&error), false, cx),
-                None => file_note("Reading the file…", None, &theme),
-            },
-            Some(read) => match &read.content {
+        let body = match (read, id) {
+            (Some(read), Some(id)) => match &read.content {
                 Content::Folder => file_note(
                     "A submodule",
                     Some("Its files belong to its own repository."),
@@ -1097,9 +1175,7 @@ impl SuperGitApp {
                 }
                 Content::Text {
                     table: Some(table), ..
-                } if rendered => {
-                    self.render_csv_table(&path, read.stamp, table.clone(), window, cx)
-                }
+                } if rendered => self.render_csv_table(&path, id, table.clone(), window, cx),
                 Content::Text { text, .. } if rendered => {
                     let base = absolute.parent().map(Path::to_path_buf).unwrap_or_default();
                     div()
@@ -1119,15 +1195,43 @@ impl SuperGitApp {
                         .into_any_element()
                 }
                 Content::Text { text, language, .. } => {
-                    self.fill_editor(&path, read.stamp, text, *language, window, cx);
-                    Editor::new(&self.browser.editor)
+                    let wrap = self.browser.wrap && !blame;
+                    self.fill_editor(&path, id.clone(), text, *language, wrap, window, cx);
+                    let code = Editor::new(&self.browser.editor)
                         // The theme's code size, zoomed as the rest.
                         .text_size(px(cx.theme().mono_font_size.as_f32()))
                         .readonly(true)
                         .bordered(false)
                         .h_full()
-                        .into_any_element()
+                        .into_any_element();
+                    if blame {
+                        let key = (worktree, path.clone(), id);
+                        self.render_blamed(code, key, text, commit, file_width, cx)
+                    } else {
+                        code
+                    }
                 }
+            },
+            _ => match error {
+                Some(error) => self.render_data_notice(
+                    if version {
+                        "Version unavailable"
+                    } else {
+                        "File unavailable"
+                    },
+                    Some(&error),
+                    false,
+                    cx,
+                ),
+                None => file_note(
+                    if version {
+                        "Reading this version…"
+                    } else {
+                        "Reading the file…"
+                    },
+                    None,
+                    &theme,
+                ),
             },
         };
         v_flex()
@@ -1138,22 +1242,34 @@ impl SuperGitApp {
             .into_any_element()
     }
 
-    /// Puts the shown file's text into the editor once per read. The same
-    /// file read again (it changed on disk) keeps its scroll.
+    /// Puts the shown read's text into the editor once per read, and wraps
+    /// its lines or not. Another read of the same file (it changed on disk,
+    /// another version) keeps its scroll.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the read's identity, text and the editor's view state"
+    )]
     fn fill_editor(
         &mut self,
         path: &str,
-        stamp: Stamp,
+        id: ReadId,
         text: &SharedString,
         language: Option<&'static str>,
+        wrap: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(worktree) = self.browser.shown.as_ref().map(|s| s.worktree.clone()) else {
             return;
         };
-        let key = (worktree, path.to_string(), stamp);
+        let key = (worktree, path.to_string(), id);
         if self.browser.in_editor.as_ref() == Some(&key) {
+            if self.browser.editor_wrap != wrap {
+                self.browser.editor_wrap = wrap;
+                self.browser
+                    .editor
+                    .update(cx, |state, cx| state.set_soft_wrap(wrap, window, cx));
+            }
             return;
         }
         let same_file = self
@@ -1161,7 +1277,6 @@ impl SuperGitApp {
             .in_editor
             .as_ref()
             .is_some_and(|(worktree, path, _)| *worktree == key.0 && *path == key.1);
-        let wrap = self.browser.wrap;
         self.browser.editor.update(cx, |state, cx| {
             let offset = state.scroll_offset();
             state.set_highlighter(language.unwrap_or("text"), cx);
@@ -1171,6 +1286,7 @@ impl SuperGitApp {
                 state.set_scroll_offset(offset, cx);
             }
         });
+        self.browser.editor_wrap = wrap;
         self.browser.in_editor = Some(key);
     }
 
@@ -1197,8 +1313,9 @@ impl SuperGitApp {
             view.browser_dirs.insert(parent.to_string());
             dir = parent;
         }
-        view.browser_file = Some(path);
+        view.browser_file = Some(path.clone());
         self.browser.rows = None;
+        self.debug_history_once(worktree, path);
         cx.notify();
     }
 }
@@ -1472,24 +1589,27 @@ fn read_file(file: &Path, path: &str, known: Option<Stamp>) -> Result<Option<Rea
     } else if meta.len() > MAX_PREVIEW_BYTES {
         Content::TooLarge { size: meta.len() }
     } else {
-        let bytes = std::fs::read(file).map_err(describe)?;
-        if bytes[..bytes.len().min(BINARY_PROBE)].contains(&0) {
-            Content::Binary {
-                size: bytes.len() as u64,
-            }
-        } else {
-            let text = String::from_utf8(bytes)
-                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
-            let language = crate::syntax::language_name(path, text.lines().next());
-            let table = csv::is_table(path).then(|| Arc::new(csv::Table::parse(path, &text)));
-            Content::Text {
-                text: text.into(),
-                language,
-                table,
-            }
-        }
+        classify(std::fs::read(file).map_err(describe)?, path)
     };
     Ok(Some(Read { stamp, content }))
+}
+
+/// A file's bytes as shown: binary or text (`path` names its language).
+fn classify(bytes: Vec<u8>, path: &str) -> Content {
+    if bytes[..bytes.len().min(BINARY_PROBE)].contains(&0) {
+        return Content::Binary {
+            size: bytes.len() as u64,
+        };
+    }
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+    let language = crate::syntax::language_name(path, text.lines().next());
+    let table = csv::is_table(path).then(|| Arc::new(csv::Table::parse(path, &text)));
+    Content::Text {
+        text: text.into(),
+        language,
+        table,
+    }
 }
 
 #[cfg(test)]

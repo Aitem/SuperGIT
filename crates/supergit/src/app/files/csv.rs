@@ -996,12 +996,12 @@ fn one_line(value: &SharedString) -> SharedString {
 
 impl SuperGitApp {
     /// The shown CSV file as a table. The same file read again (it changed
-    /// on disk) keeps the table, its scroll, column widths, sort and
-    /// picked cells, with the new values.
+    /// on disk, another version) keeps the table, its scroll, column
+    /// widths, sort and picked cells, with the new values.
     pub(super) fn render_csv_table(
         &mut self,
         path: &str,
-        stamp: Stamp,
+        id: ReadId,
         table: Arc<Table>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1009,7 +1009,7 @@ impl SuperGitApp {
         let Some(worktree) = self.browser.shown.as_ref().map(|s| s.worktree.clone()) else {
             return div().into_any_element();
         };
-        let key = (worktree, path.to_string(), stamp);
+        let key = (worktree, path.to_string(), id);
         let state = match self.browser.table.take() {
             Some((built, state)) if built == key => state,
             Some((built, state)) if built.0 == key.0 && built.1 == key.1 => {

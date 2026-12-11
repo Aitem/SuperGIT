@@ -124,6 +124,10 @@ fn bind_terminal_keys(cx: &mut App) {
                 "ctrl-n",
                 "ctrl-p",
                 "ctrl-shift-e",
+                "ctrl-alt-b",
+                "ctrl-alt-v",
+                "ctrl-alt-[",
+                "ctrl-alt-]",
                 // Back (`app::BACK_KEYS`): a word left in shells.
                 "alt-left",
             ]
@@ -242,6 +246,11 @@ fn main() -> Result<()> {
             KeyBinding::new(shortcut!("+"), zoom::ZoomIn, None),
             KeyBinding::new(shortcut!("-"), zoom::ZoomOut, None),
             KeyBinding::new(shortcut!("0"), zoom::ActualSize, None),
+            // The file shown in Files: its blame and versions.
+            KeyBinding::new(shortcut!("alt-b"), app::ToggleBlame, None),
+            KeyBinding::new(shortcut!("alt-v"), app::ToggleFileVersions, None),
+            KeyBinding::new(shortcut!("alt-["), app::OlderFileVersion, None),
+            KeyBinding::new(shortcut!("alt-]"), app::NewerFileVersion, None),
             // A CSV table in the Files plugin: copy its picked cells, pick all.
             KeyBinding::new(
                 shortcut!("c"),
@@ -470,6 +479,12 @@ pub(crate) fn set_app_menus(cx: &mut App) {
                 MenuItem::action("Toggle Terminal", app::ToggleTerminal),
                 MenuItem::action("Toggle History", app::ToggleHistory),
                 MenuItem::action("Toggle Files", app::ToggleFiles),
+                MenuItem::submenu(Menu::new("Blame and Versions").items([
+                    MenuItem::action("Toggle Blame", app::ToggleBlame),
+                    MenuItem::action("Toggle Versions", app::ToggleFileVersions),
+                    MenuItem::action("Older Version", app::OlderFileVersion),
+                    MenuItem::action("Newer Version", app::NewerFileVersion),
+                ])),
                 MenuItem::action("Back to List", app::ReviewBack),
                 MenuItem::action("New Agent Conversation", app::NewClaudeChat),
                 MenuItem::separator(),
