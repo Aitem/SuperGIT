@@ -297,6 +297,28 @@ impl SuperGitApp {
             .enumerate()
             .map(|(ix, root)| self.render_project_node(ix, root, &theme, cx))
             .collect();
+        // A long project scrolled past its row keeps the row at the tree's
+        // top, until the next project's row pushes it away. Its line under
+        // it lies on the next project's line above.
+        let pinned = crate::sticky::pinned_child(&self.sidebar_scroll, px(PROJECT_ROW));
+        let pinned_row = pinned.and_then(|(ix, shift)| {
+            let root = roots.get(ix)?;
+            Some(
+                div()
+                    .id("project-pinned")
+                    // Clicks are its own, not the rows' under it; the
+                    // wheel still scrolls the tree.
+                    .block_mouse_except_scroll()
+                    .absolute()
+                    .top(shift)
+                    .left_0()
+                    .right_0()
+                    .bg(theme.sidebar)
+                    .border_b_1()
+                    .border_color(theme.sidebar_border)
+                    .child(self.render_project_row(root, &theme, cx)),
+            )
+        });
         // Its buttons are squares as in the right rail, a line between them.
         let square = |id, icon| {
             square_button(id, icon)
@@ -372,12 +394,26 @@ impl SuperGitApp {
             .child(header)
             .child(
                 v_flex()
-                    .id("sidebar-tree")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .pb_2()
-                    .overflow_y_scroll()
-                    .children(tree),
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("sidebar-tree")
+                            .flex_1()
+                            .min_h_0()
+                            .pb_2()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sidebar_scroll)
+                            .children(tree),
+                    )
+                    .children(pinned_row)
+                    .child(crate::sticky::keep_up(
+                        &self.sidebar_scroll,
+                        px(PROJECT_ROW),
+                        pinned,
+                    )),
             )
             // The radio at its foot, whatever project is open.
             .child(self.render_radio_widget(cx))
@@ -544,31 +580,26 @@ impl SuperGitApp {
         Some((path.to_path_buf(), chat.read(cx).local_id().to_string()))
     }
 
-    /// A project's row and, unfolded, its worktrees.
-    fn render_project_node(
+    /// A project's row, which is also its main checkout's: its mark, name,
+    /// counts and signal, "+" (a new worktree) and the fold chevron. The
+    /// tree draws it at the top of the project's node and, while the tree
+    /// has scrolled past it, pinned at the tree's top edge.
+    fn render_project_row(
         &self,
-        ix: usize,
         root: &Path,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = self.active_root() == Some(root);
         let folded = self.persisted.projects.is_folded(root);
-        let snapshot = if active {
-            None
+        let worktrees = if active {
+            &self.worktrees[..]
         } else {
             self.snapshot_scope(root)
-        };
-        let signal = Signal::of_project(self.project_activity(root, cx));
-        // The project's row is its main checkout: no row of its own below.
-        let (scope, worktrees) = if active {
-            (Some(self.active_scope()), &self.worktrees[..])
-        } else {
-            snapshot.map_or((None, &[][..]), |(scope, worktrees)| {
-                (Some(scope), worktrees)
-            })
+                .map_or(&[][..], |(_, worktrees)| worktrees)
         };
         let main = worktrees.iter().find(|info| info.wt.is_main);
+        let signal = Signal::of_project(self.project_activity(root, cx));
         let selected = main.is_some_and(|main| {
             active
                 && self.selected.as_deref() == Some(main.path())
@@ -705,7 +736,34 @@ impl SuperGitApp {
                         .text_color(theme.muted_foreground),
                     ),
             );
-        let row = self.repository_menu(row, root, main.map(WorktreeInfo::path), active, folder, cx);
+        self.repository_menu(row, root, main.map(WorktreeInfo::path), active, folder, cx)
+    }
+
+    /// A project's row and, unfolded, its worktrees.
+    fn render_project_node(
+        &self,
+        ix: usize,
+        root: &Path,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.active_root() == Some(root);
+        let folded = self.persisted.projects.is_folded(root);
+        let snapshot = if active {
+            None
+        } else {
+            self.snapshot_scope(root)
+        };
+        // The project's row is its main checkout: no row of its own below.
+        let (scope, worktrees) = if active {
+            (Some(self.active_scope()), &self.worktrees[..])
+        } else {
+            snapshot.map_or((None, &[][..]), |(scope, worktrees)| {
+                (Some(scope), worktrees)
+            })
+        };
+        let main = worktrees.iter().find(|info| info.wt.is_main);
+        let row = self.render_project_row(root, theme, cx);
 
         // The main checkout's conversations, under its row.
         let main_agents = match (folded, scope, main) {

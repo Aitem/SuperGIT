@@ -12,6 +12,7 @@ mod files;
 pub(crate) use files::{CopyTableSelection, SelectAllCells, TABLE_KEY_CONTEXT, ToggleFiles};
 mod issue_worktree;
 mod issues;
+mod pinned_header;
 mod projects;
 mod pulls;
 mod radio;
@@ -294,6 +295,10 @@ pub struct SuperGitApp {
     changes_diff: Entity<DiffState>,
     /// The sidebar's width (window-wide, not per project).
     sidebar_layout: Entity<ResizableState>,
+    /// The sidebar's tree: its top project's row stays in sight.
+    sidebar_scroll: ScrollHandle,
+    /// The line diffs' pinned file headers, by `FileList`.
+    diff_pins: [std::rc::Rc<crate::sticky::DiffPin>; 3],
     /// The conversation and the review panel right of it.
     review_layout: Entity<ResizableState>,
     changes_layout: Entity<ResizableState>,
@@ -555,6 +560,8 @@ impl SuperGitApp {
             history: History::default(),
             changes_diff,
             sidebar_layout: cx.new(|_| ResizableState::default()),
+            sidebar_scroll: ScrollHandle::new(),
+            diff_pins: Default::default(),
             review_layout: cx.new(|_| ResizableState::default()),
             changes_layout: cx.new(|_| ResizableState::default()),
             history_layout: cx.new(|_| ResizableState::default()),
@@ -959,11 +966,12 @@ impl SuperGitApp {
             }
         });
         if let Some(position) = position {
-            let state = if commit {
-                &self.commit_diff
+            let (state, list) = if commit {
+                (&self.commit_diff, FileList::Commit)
             } else {
-                &self.changes_diff
+                (&self.changes_diff, FileList::Changes)
             };
+            self.diff_jumped_to(list, &position.path, cx);
             state.update(cx, |state, cx| {
                 state.scroll_to_line(
                     DiffLinePosition::new(
@@ -4026,49 +4034,91 @@ impl SuperGitApp {
         // A PR whose commits are not local keeps the line diff.
         let difftastic =
             self.difftastic_active() && !(list == FileList::Pull && self.pr_difft_unavailable());
-        let content = if difftastic {
-            match list {
+        let pin = self.diff_pin(list).clone();
+        let (content, pinned) = if difftastic {
+            let content = match list {
                 FileList::Changes => self.changes_difft.clone().into_any_element(),
                 FileList::Commit => self.commit_difft.clone().into_any_element(),
                 FileList::Pull => self.pulls.difft.clone().into_any_element(),
-            }
-        } else {
-            let state = match list {
-                FileList::Changes => &self.changes_diff,
-                FileList::Commit => &self.commit_diff,
-                FileList::Pull => &self.pulls.diff,
             };
+            (content, None)
+        } else {
+            let state = self.diff_state(list);
             // Split wraps long lines so each side keeps half the width, as
             // on GitHub; Unified scrolls sideways instead.
             let diff = Diff::new(state)
                 .line_number(true)
                 .soft_wrap(self.diff_layout == DiffLayout::Split);
-            // A commit's pane needs to know when the diff shows its top.
-            let diff = match (list, state.read(cx).files().first()) {
-                (FileList::Commit, Some(first)) => {
-                    let first = first.path().clone();
-                    let chain = self.commit_chain.clone();
-                    diff.render_header_prefix(move |file, _, _| {
-                        if *file.path() == first {
-                            commit_pane::ScrollChain::header_probe(&chain)
-                        } else {
-                            div().absolute().into_any_element()
-                        }
-                    })
-                }
-                _ => diff,
-            };
-            self.with_review_cards(diff, list, cx).into_any_element()
+            let files = state.read(cx).files();
+            // The file at the top keeps its header in sight: each header
+            // says where it is, and a commit's pane also needs to know
+            // when the diff shows its top.
+            let pinned_file = pin.begin(files);
+            let index: HashMap<SharedString, usize> = files
+                .iter()
+                .enumerate()
+                .map(|(ix, file)| (file.path().clone(), ix))
+                .collect();
+            let chain = (list == FileList::Commit).then(|| self.commit_chain.clone());
+            let probes = pin.clone();
+            let diff = diff.render_header_prefix(move |file, _, _| {
+                let Some(&ix) = index.get(file.path()) else {
+                    return div().absolute().into_any_element();
+                };
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w_0()
+                    .child(crate::sticky::DiffPin::probe(&probes, ix))
+                    .children(
+                        chain
+                            .as_ref()
+                            .filter(|_| ix == 0)
+                            .map(commit_pane::ScrollChain::header_probe),
+                    )
+                    .into_any_element()
+            });
+            let header =
+                pinned_file.and_then(|file| self.render_pinned_diff_header(list, file, cx));
+            // Inside the diff's frame, over its rows.
+            let pinned = div()
+                .absolute()
+                .top_0()
+                .left(gpui_kit::px(1.))
+                .right(gpui_kit::px(1.))
+                .child(crate::sticky::DiffPin::pinned(&pin, pinned_file, header));
+            (
+                self.with_review_cards(diff, list, cx).into_any_element(),
+                Some(pinned),
+            )
         };
+        let line_diff = pinned.is_some();
+        let keys_pin = pin.clone();
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
+            .when(line_diff, |body| {
+                body.child(crate::sticky::DiffPin::reset(&pin))
+            })
             .child(content)
+            .children(pinned)
             .when(list == FileList::Commit, |body| {
                 body.child(commit_pane::ScrollChain::diff_top_probe(&self.commit_chain))
+            })
+            // Keys move the diff (arrows, pages, Home, End, a selection
+            // grown): the pinned header waits for a header in sight.
+            .when(line_diff, |body| {
+                body.capture_key_down(move |event, _, _| {
+                    let key = event.keystroke.key.as_str();
+                    if matches!(key, "up" | "down" | "pageup" | "pagedown" | "home" | "end") {
+                        keys_pin.forget();
+                    }
+                })
             })
             .context_menu(move |menu, _, cx| {
                 let Some(owner) = owner.upgrade() else {

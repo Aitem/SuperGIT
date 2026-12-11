@@ -972,6 +972,9 @@ impl SuperGitApp {
             self.pulls
                 .difft
                 .update(cx, |view, cx| view.scroll_to_file(&path, cx));
+            if line.is_some() {
+                self.diff_jumped_to(FileList::Pull, &path, cx);
+            }
             self.pulls.diff.update(cx, |diff, cx| match line {
                 Some((side, line)) => {
                     diff.scroll_to_line(DiffLinePosition::new(path, side, line), cx)
