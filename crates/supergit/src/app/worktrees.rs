@@ -248,7 +248,7 @@ impl SuperGitApp {
         } else if self.worktree_busy(info, cx) {
             Some("An agent is working here or waiting for your answer. Stop it first.")
         } else if plan.is_none() {
-            Some("Its branch is unknown (detached HEAD?). Refresh, or create a branch first.")
+            Some("Git's records of it could not be read: its branch has no history (reflog), or it has no commit yet. Refresh and try again.")
         } else {
             None
         }
@@ -405,7 +405,7 @@ impl SuperGitApp {
                 let fetch=proof.map(|proof| (|| -> anyhow::Result<()> {
                     let origin=sg_git::git(&root,["remote","get-url","origin"])?;
                     anyhow::ensure!(plans.iter().all(|plan| proof.iter().any(|pr|
-                        sg_github::merged_pr_matches(pr,origin.trim(),&plan.branch,&plan.tip,std::time::SystemTime::now()))),
+                        plan.branch.as_deref().is_some_and(|branch| sg_github::merged_pr_matches(pr,origin.trim(),branch,&plan.tip,std::time::SystemTime::now())))),
                         "Merged PR proof no longer matches the repository and local branch");
                     sg_git::fetch_cleanup_base(&root,&policy,origin.trim())
                 })().map_err(model::git_error_message));
@@ -422,6 +422,8 @@ impl SuperGitApp {
                 let mut rows=Vec::new();
                 let (mut stopped,mut kept)=(0,0);
                 let mut removed=std::collections::HashSet::new();
+                // Of those, the ones that had a branch to delete (a detached HEAD has none).
+                let mut branches=0;
                 let view=this.persisted.repositories.entry(root.clone()).or_default();
                 for (plan,result) in results {
                     this.cleanup_paths.remove(&plan.path);
@@ -429,12 +431,17 @@ impl SuperGitApp {
                         Ok(outcome)=>{
                             removed.insert(plan.path.clone());
                             view.worktrees.remove(&plan.path);view.conversations.remove(&plan.path);view.active_conversations.remove(&plan.path);view.move_to_group(&plan.path,None);
-                            view.pending_branch_cleanup.retain(|pending| pending.deletion.branch != plan.branch);
+                            view.pending_branch_cleanup.retain(|pending| Some(&pending.deletion.branch) != plan.branch.as_ref());
                             let folder=md_code(&plan.path.display().to_string());
-                            let branch=md_code(&plan.branch);
+                            let branch=plan.branch.as_deref().map(md_code).unwrap_or_default();
                             match outcome {
                                 sg_git::CleanupOutcome::Complete=>rows.push(CleanupResult {
-                                    message:format!("Deleted {folder} and its local branch {branch}."),
+                                    message:if plan.branch.is_some() {
+                                        branches+=1;
+                                        format!("Deleted {folder} and its local branch {branch}.")
+                                    } else {
+                                        format!("Deleted {folder}: it was on a detached HEAD, with no branch to delete.")
+                                    },
                                     error:false,retry:None,
                                 }),
                                 sg_git::CleanupOutcome::BranchPreserved {pending,error}=>{
@@ -469,8 +476,7 @@ impl SuperGitApp {
                 this.cleanup_results_open=!automatic && errors>0 && same_repository;
                 this.flash(if stopped>0 {format!("Did not delete {}: see Deletion details",counted(stopped,"worktree","worktrees"))}
                     else if kept>0 {format!("Deleted, but kept {}: see Deletion details",counted(kept,"local branch","local branches"))}
-                    else if removed.len()==1 {"Deleted the worktree and its local branch".to_string()}
-                    else {format!("Deleted {} and their local branches",counted(removed.len(),"worktree","worktrees"))},stopped>0,cx);
+                    else {deleted_summary(removed.len(),branches)},stopped>0,cx);
                 if this.cleanup_results_open && let Some(window)=cx.windows().first().copied() {
                     let focus=this.cleanup_handle.clone();let _=window.update(cx,|_,window,cx| focus.focus(window,cx));
                 }
@@ -687,8 +693,10 @@ impl SuperGitApp {
                                     .disabled(busy)
                                     .tooltip(if busy {
                                         "Wait for the running deletion to finish"
-                                    } else {
+                                    } else if plan.branch.is_some() {
                                         "Delete the folder and its branch, losing the work named above"
+                                    } else {
+                                        "Delete the folder, losing the work named above"
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.force_cleanup(plan.clone(), cx)
@@ -1003,8 +1011,9 @@ impl SuperGitApp {
         cx.notify();
     }
 
-    /// Screenshot builds only: `SUPERGIT_DEBUG_CLEANUP=<branch>` opens the
-    /// delete preview for that branch's worktree once worktrees are loaded;
+    /// Screenshot builds only: `SUPERGIT_DEBUG_CLEANUP=<branch>` (or the
+    /// worktree folder's name) opens the delete preview for that worktree
+    /// once worktrees are loaded;
     /// `SUPERGIT_DEBUG_CLEANUP_CONFIRM=delete|anyway` presses that button
     /// three seconds later (the results dialog).
     #[cfg(feature = "screenshot")]
@@ -1018,7 +1027,15 @@ impl SuperGitApp {
         let Some(path) = self
             .worktrees
             .iter()
-            .find(|info| info.wt.branch.as_deref() == Some(branch.as_str()))
+            // A branch, or a folder's name (a detached HEAD has no branch).
+            .find(|info| {
+                info.wt.branch.as_deref() == Some(branch.as_str())
+                    || info
+                        .wt
+                        .path
+                        .file_name()
+                        .is_some_and(|name| name == branch.as_str())
+            })
             .map(|info| info.wt.path.clone())
         else {
             return;
@@ -1165,10 +1182,15 @@ impl SuperGitApp {
                     line(
                         IconName::CircleCheck,
                         theme.success,
-                        format!(
-                            "Nothing unsaved, and {} has all of its commits.",
-                            md_code(&base)
-                        ),
+                        if target.branch.is_some() {
+                            format!(
+                                "Nothing unsaved, and {} has all of its commits.",
+                                md_code(&base)
+                            )
+                        } else {
+                            "Nothing unsaved: a branch, tag or remote has all of its commits."
+                                .to_string()
+                        },
                     );
                 }
             }
@@ -1202,6 +1224,8 @@ impl SuperGitApp {
         let deletable = any && !checking && targets.iter().all(CleanupTarget::deletable);
         let forceable = any && !checking && !blocked;
         let at_risk = targets.iter().any(CleanupTarget::at_risk);
+        // A detached HEAD has no branch: only its folder goes.
+        let branches = targets.iter().any(|target| target.branch.is_some());
         let title = match targets.as_slice() {
             [_] => "Delete this worktree?".to_string(),
             targets => format!(
@@ -1221,10 +1245,11 @@ impl SuperGitApp {
                 .text_color(theme.muted_foreground)
                 .child(TextView::markdown(
                     "cleanup-explained",
-                    if at_risk {
-                        "**Delete** keeps everything listed above: it stops for unsaved work and keeps such a branch. **Delete anyway** deletes the folder and the branch with all of it. Idle agents in the worktree are stopped either way."
-                    } else {
-                        "**Delete** removes the folder and its local branch. Idle agents in the worktree are stopped."
+                    match (at_risk, branches) {
+                        (true, true) => "**Delete** keeps everything listed above: it stops for unsaved work and keeps such a branch. **Delete anyway** deletes the folder and the branch with all of it. Idle agents in the worktree are stopped either way.",
+                        (true, false) => "**Delete** keeps everything listed above: it stops for unsaved work. **Delete anyway** deletes the folder with all of it. Idle agents in the worktree are stopped either way.",
+                        (false, true) => "**Delete** removes the folder and its local branch. Idle agents in the worktree are stopped.",
+                        (false, false) => "**Delete** removes the folder; it is on a detached HEAD, so no branch goes. Idle agents in the worktree are stopped.",
                     },
                 ))
                 .into_any_element(),
@@ -1261,10 +1286,12 @@ impl SuperGitApp {
                                 .danger()
                                 .outline()
                                 .disabled(!forceable)
-                                .tooltip(if forceable {
+                                .tooltip(if !forceable {
+                                    why_not
+                                } else if branches {
                                     "Delete the folder and the branch, losing everything listed above"
                                 } else {
-                                    why_not
+                                    "Delete the folder, losing everything listed above"
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.confirm_cleanup(true, window, cx)
@@ -1277,10 +1304,12 @@ impl SuperGitApp {
                             .small()
                             .danger()
                             .disabled(!deletable)
-                            .tooltip(if deletable {
+                            .tooltip(if !deletable {
+                                why_not
+                            } else if branches {
                                 "Delete the folder and its local branch; nothing unsaved is lost (Return)"
                             } else {
-                                why_not
+                                "Delete the folder; nothing unsaved is lost (Return)"
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_cleanup(false, window, cx)
@@ -1341,6 +1370,25 @@ fn md_plain(text: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// The status bar after a deletion: how many worktrees went, and how many
+/// local branches with them (a detached HEAD has none).
+fn deleted_summary(worktrees: usize, branches: usize) -> String {
+    match (worktrees, branches) {
+        (1, 1) => "Deleted the worktree and its local branch".to_string(),
+        (1, _) => "Deleted the worktree".to_string(),
+        (n, b) if b == n => format!(
+            "Deleted {} and their local branches",
+            counted(n, "worktree", "worktrees")
+        ),
+        (n, 0) => format!("Deleted {}", counted(n, "worktree", "worktrees")),
+        (n, b) => format!(
+            "Deleted {} and {}",
+            counted(n, "worktree", "worktrees"),
+            counted(b, "local branch", "local branches")
+        ),
+    }
 }
 
 /// `text` as inline code (paths, branch names, SHAs).

@@ -471,3 +471,67 @@ fn submodule_commits_the_main_checkout_also_has_are_not_lost() {
     assert!(matches!(outcome, CleanupOutcome::Complete));
     assert!(!fixture.task.exists());
 }
+
+#[test]
+fn a_detached_worktree_goes_without_touching_any_branch() {
+    let fixture = Fixture::new();
+    fixture.git(&fixture.task, &["switch", "-q", "--detach"]);
+    let plan = fixture.plan();
+    assert_eq!(plan.branch, None);
+
+    let check = sg_git::cleanup_check(&plan, &CleanupPolicy::default()).unwrap();
+    assert!(check.is_safe(), "{check:?}");
+    let outcome = sg_git::cleanup_worktree(&plan, &CleanupPolicy::default()).unwrap();
+
+    assert!(matches!(outcome, CleanupOutcome::Complete));
+    assert!(!fixture.task.exists());
+    // The branch it had left is no business of this deletion.
+    assert!(fixture.branch_exists());
+    assert_eq!(sg_git::list_worktrees(&fixture.root).unwrap().len(), 1);
+}
+
+#[test]
+fn commits_only_a_detached_head_has_stop_a_normal_delete() {
+    let fixture = Fixture::new();
+    fixture.git(&fixture.task, &["switch", "-q", "--detach"]);
+    fixture.commit_task();
+    let plan = fixture.plan();
+
+    let check = sg_git::cleanup_check(&plan, &CleanupPolicy::default()).unwrap();
+    assert_eq!(
+        check.unsaved,
+        ["1 commit on its detached HEAD that no branch, tag or remote has"]
+    );
+    let error = sg_git::cleanup_worktree(&plan, &CleanupPolicy::default()).unwrap_err();
+    assert!(
+        error.to_string().contains("detached HEAD has 1 commit"),
+        "{error}"
+    );
+    assert!(fixture.task.exists());
+
+    // A tag keeps the commit: nothing would be lost any more.
+    fixture.git(&fixture.task, &["tag", "kept"]);
+    assert!(
+        sg_git::cleanup_check(&plan, &CleanupPolicy::default())
+            .unwrap()
+            .is_safe()
+    );
+    fixture.git(&fixture.root, &["tag", "-d", "kept"]);
+
+    let outcome = sg_git::cleanup_worktree(&plan, &forced()).unwrap();
+    assert!(matches!(outcome, CleanupOutcome::Complete));
+    assert!(!fixture.task.exists());
+    assert!(fixture.branch_exists());
+}
+
+#[test]
+fn a_detached_worktree_is_never_cleaned_up_automatically() {
+    let fixture = Fixture::new();
+    fixture.git(&fixture.task, &["switch", "-q", "--detach"]);
+    let automatic = CleanupPolicy {
+        automatic: true,
+        ..Default::default()
+    };
+    assert!(sg_git::cleanup_worktree(&fixture.plan(), &automatic).is_err());
+    assert!(fixture.task.exists());
+}

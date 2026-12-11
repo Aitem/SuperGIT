@@ -62,17 +62,23 @@ impl BranchIdentity {
 pub struct WorktreeIdentity {
     git_dir: PathBuf,
     registration: FileIdentity,
-    branch: BranchIdentity,
+    /// The branch's history; none on a detached HEAD.
+    branch: Option<BranchIdentity>,
 }
 
 impl WorktreeIdentity {
     pub fn same_lifecycle(&self, other: &Self) -> bool {
         self.git_dir == other.git_dir
             && self.registration == other.registration
-            && self.branch.file == other.branch.file
+            && self.branch.as_ref().map(|branch| &branch.file)
+                == other.branch.as_ref().map(|branch| &branch.file)
     }
     pub fn predates(&self, time: SystemTime) -> bool {
-        self.registration.created <= time && self.branch.created() <= time
+        self.registration.created <= time
+            && self
+                .branch
+                .as_ref()
+                .is_none_or(|branch| branch.created() <= time)
     }
 }
 
@@ -82,10 +88,6 @@ pub fn worktree_identity(common_dir: &Path, worktree: &Worktree) -> Result<Workt
         !worktree.is_main && !worktree.is_bare,
         "Only a linked worktree has a cleanup identity"
     );
-    let branch = worktree
-        .branch
-        .as_deref()
-        .context("Detached worktrees need manual Git management")?;
     let pointer = std::fs::read_to_string(worktree.path.join(".git"))?;
     let pointer = pointer
         .trim()
@@ -99,7 +101,11 @@ pub fn worktree_identity(common_dir: &Path, worktree: &Worktree) -> Result<Workt
     Ok(WorktreeIdentity {
         registration: FileIdentity::read(&git_dir)?,
         git_dir,
-        branch: BranchIdentity::read(common_dir, branch)?,
+        branch: worktree
+            .branch
+            .as_deref()
+            .map(|branch| BranchIdentity::read(common_dir, branch))
+            .transpose()?,
     })
 }
 
@@ -108,7 +114,9 @@ pub struct CleanupPlan {
     pub root: PathBuf,
     pub common_dir: PathBuf,
     pub path: PathBuf,
-    pub branch: String,
+    /// The worktree's branch, deleted with it; none on a detached HEAD,
+    /// where only the folder goes.
+    pub branch: Option<String>,
     pub tip: String,
     pub identity: WorktreeIdentity,
 }
@@ -128,10 +136,7 @@ impl CleanupPlan {
             root: repo.root.clone(),
             common_dir: repo.common_dir.clone(),
             path: worktree.path.clone(),
-            branch: worktree
-                .branch
-                .clone()
-                .context("Detached worktrees need manual Git management")?,
+            branch: worktree.branch.clone(),
             tip: status
                 .head_oid
                 .clone()
@@ -313,7 +318,9 @@ pub fn fetch_cleanup_base(
     Ok(())
 }
 
-fn validate_plan(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<BranchDeletion> {
+/// The previewed worktree, unchanged and safe to remove; its branch's
+/// deletion to follow, none on a detached HEAD.
+fn validate_plan(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Option<BranchDeletion>> {
     let repo = verify_repository(&plan.root, &plan.common_dir)?;
     let worktree = list_worktrees(&repo.root)?
         .into_iter()
@@ -326,8 +333,7 @@ fn validate_plan(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<BranchDel
     ensure!(worktree.locked.is_none(), "This worktree is locked");
     ensure!(worktree.prunable.is_none(), "This worktree is unavailable");
     ensure!(
-        worktree.branch.as_deref() == Some(plan.branch.as_str())
-            && worktree.head.as_deref() == Some(plan.tip.as_str()),
+        worktree.branch == plan.branch && worktree.head.as_deref() == Some(plan.tip.as_str()),
         "The worktree branch or commit changed; preview cleanup again"
     );
     let status = status(&plan.path)?;
@@ -336,23 +342,57 @@ fn validate_plan(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<BranchDel
         "It has uncommitted changes. Nothing was deleted."
     );
     ensure!(
-        status.branch.as_deref() == Some(plan.branch.as_str())
-            && status.head_oid.as_deref() == Some(plan.tip.as_str()),
+        status.branch == plan.branch && status.head_oid.as_deref() == Some(plan.tip.as_str()),
         "The worktree changed; preview cleanup again"
     );
     ensure!(
         worktree_identity(&repo.common_dir, &worktree)? == plan.identity,
         "The worktree or branch was recreated or changed; preview cleanup again"
     );
-    ensure_unprotected(&repo.root, &plan.branch, policy)?;
-    Ok(BranchDeletion {
+    let (Some(branch), Some(identity)) = (&plan.branch, &plan.identity.branch) else {
+        // A detached HEAD: no branch keeps its commits once it is gone.
+        let lost = only_on_head(&repo.root, &plan.tip)?;
+        ensure!(
+            lost == 0,
+            "Its detached HEAD has {} that no branch, tag or remote has. Nothing was deleted.",
+            commits(lost)
+        );
+        return Ok(None);
+    };
+    ensure_unprotected(&repo.root, branch, policy)?;
+    Ok(Some(BranchDeletion {
         root: repo.root,
         common_dir: repo.common_dir,
-        branch: plan.branch.clone(),
+        branch: branch.clone(),
         tip: plan.tip.clone(),
         base_ref: base_ref(&plan.root, policy)?,
-        identity: plan.identity.branch.clone(),
-    })
+        identity: identity.clone(),
+    }))
+}
+
+/// Commits reachable from `tip` and from no branch, tag or remote: what a
+/// detached HEAD loses with its worktree.
+fn only_on_head(root: &Path, tip: &str) -> Result<usize> {
+    count(
+        root,
+        &[
+            "rev-list",
+            "--count",
+            tip,
+            "--not",
+            "--branches",
+            "--tags",
+            "--remotes",
+        ],
+    )
+}
+
+/// "1 commit", "3 commits".
+fn commits(count: usize) -> String {
+    match count {
+        1 => "1 commit".to_string(),
+        n => format!("{n} commits"),
+    }
 }
 
 fn safe_deletion_base(
@@ -571,6 +611,17 @@ pub fn cleanup_check(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Clean
         &submodule_checkouts(&plan.path)?,
     )?);
     let tip = plan.tip.as_str();
+    if plan.branch.is_none() {
+        // No branch keeps the commits only this HEAD has: they are unsaved.
+        let lost = only_on_head(&plan.root, tip)?;
+        if lost > 0 {
+            check.unsaved.push(format!(
+                "{} on its detached HEAD that no branch, tag or remote has",
+                commits(lost)
+            ));
+        }
+        return Ok(check);
+    }
     match base_ref(&plan.root, policy) {
         Ok(base) => {
             check.unmerged = count(&plan.root, &["rev-list", "--count", tip, "--not", &base])?;
@@ -611,14 +662,16 @@ fn validate_forced(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Repo> {
     );
     ensure!(worktree.locked.is_none(), "This worktree is locked");
     ensure!(
-        worktree.branch.as_deref() == Some(plan.branch.as_str()),
+        worktree.branch == plan.branch,
         "The worktree switched to another branch; preview again"
     );
     ensure!(
         worktree_identity(&repo.common_dir, &worktree)?.same_lifecycle(&plan.identity),
         "The worktree or branch was recreated; preview again"
     );
-    ensure_unprotected(&repo.root, &plan.branch, policy)?;
+    if let Some(branch) = &plan.branch {
+        ensure_unprotected(&repo.root, branch, policy)?;
+    }
     Ok(repo)
 }
 
@@ -667,13 +720,17 @@ pub fn force_delete_branch(pending: &BranchDeletion, policy: &CleanupPolicy) -> 
 /// Remove the worktree with everything in it, then its branch.
 fn cleanup_forced(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<CleanupOutcome> {
     let repo = validate_forced(plan, policy)?;
+    let Some(branch) = &plan.branch else {
+        remove_worktree(&repo.root, &plan.path, true)?;
+        return Ok(CleanupOutcome::Complete);
+    };
     let tip = git(
         &repo.root,
         [
             "show-ref",
             "--verify",
             "--hash",
-            &format!("refs/heads/{}", plan.branch),
+            &format!("refs/heads/{branch}"),
         ],
     )?
     .trim()
@@ -681,11 +738,11 @@ fn cleanup_forced(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<CleanupO
     let pending = BranchDeletion {
         root: repo.root.clone(),
         common_dir: repo.common_dir.clone(),
-        branch: plan.branch.clone(),
+        branch: branch.clone(),
         tip,
         // Only a later normal retry needs it; a forced one does not.
         base_ref: base_ref(&repo.root, policy).unwrap_or_default(),
-        identity: BranchIdentity::read(&repo.common_dir, &plan.branch)?,
+        identity: BranchIdentity::read(&repo.common_dir, branch)?,
     };
     remove_worktree(&repo.root, &plan.path, true)?;
     match force_delete_branch(&pending, policy) {
@@ -703,7 +760,10 @@ pub fn cleanup_worktree(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Cl
     }
     let pending = validate_plan(plan, policy)?;
     if policy.automatic {
-        safe_deletion_base(&pending, policy, Some(&plan.path))?;
+        let pending = pending
+            .as_ref()
+            .context("Automatic cleanup needs the worktree's branch")?;
+        safe_deletion_base(pending, policy, Some(&plan.path))?;
     }
     // Git removes a worktree with initialized submodules only with --force,
     // which also skips its own last check for local changes: do both checks
@@ -722,6 +782,9 @@ pub fn cleanup_worktree(plan: &CleanupPlan, policy: &CleanupPolicy) -> Result<Cl
         );
     }
     remove_worktree(&plan.root, &plan.path, !submodules.is_empty())?;
+    let Some(pending) = pending else {
+        return Ok(CleanupOutcome::Complete);
+    };
     match delete_cleanup_branch(&pending, policy) {
         Ok(()) => Ok(CleanupOutcome::Complete),
         Err(error) => Ok(CleanupOutcome::BranchPreserved {
