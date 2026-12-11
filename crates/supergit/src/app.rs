@@ -9,7 +9,10 @@ mod drill;
 pub(crate) use drill::BACK_KEYS;
 mod edit;
 mod files;
-pub(crate) use files::{CopyTableSelection, SelectAllCells, TABLE_KEY_CONTEXT, ToggleFiles};
+pub(crate) use files::{
+    CopyTableSelection, NewerFileVersion, OlderFileVersion, SelectAllCells, TABLE_KEY_CONTEXT,
+    ToggleBlame, ToggleFileVersions, ToggleFiles,
+};
 mod issue_worktree;
 mod issues;
 mod pinned_header;
@@ -5705,6 +5708,10 @@ impl Render for SuperGitApp {
             .on_action(cx.listener(Self::toggle_history))
             .on_action(cx.listener(Self::toggle_files_panel))
             .on_action(cx.listener(Self::copy_table_selection))
+            .on_action(cx.listener(Self::toggle_blame))
+            .on_action(cx.listener(Self::toggle_file_versions))
+            .on_action(cx.listener(Self::older_file_version))
+            .on_action(cx.listener(Self::newer_file_version))
             .on_action(cx.listener(Self::toggle_radio_playlist))
             .on_action(cx.listener(Self::radio_play_pause))
             .on_action(cx.listener(Self::radio_next))

@@ -51,7 +51,8 @@ Platform differences stay behind small seams; keep both working:
 crates/
   sg_git/      git core: worktrees, status, log, diffs (git CLI, porcelain -z);
                difftastic.rs runs the optional `difft` and aligns its JSON;
-               submodule.rs inlines changed submodules' own diffs
+               submodule.rs inlines changed submodules' own diffs;
+               file_history.rs: a file's commits, content at one, blame
   sg_github/   pull requests and issues through the `gh` CLI
   sg_agents/   provider-neutral agent layer: `Provider`, chat model
                (chat.rs: Conversation/Item/PermissionRequest), `AgentProcess`
@@ -433,6 +434,9 @@ real (unfocused) window — keep them few, the user may be working.
 `SUPERGIT_DEBUG_FILE=<path>` (screenshot builds, with `SUPERGIT_TAB=files`)
 shows that file of the worktree, its folders open, and
 `SUPERGIT_DEBUG_FILES_SEARCH=<query>` starts the tree's search with it;
+`SUPERGIT_DEBUG_FILE_BLAME=1` shows that file's blame,
+`SUPERGIT_DEBUG_FILE_VERSION=<steps>` its versions that many steps back
+and `SUPERGIT_DEBUG_FILE_VERSIONS_PICKER=1` their picker;
 `SUPERGIT_CHANGES_TREE=1` (screenshot builds) shows the Changes list as a tree;
 `SUPERGIT_DEBUG_REBASE=<branch>` (screenshot builds) opens the Rebase dialog;
 `SUPERGIT_DEBUG_CLEANUP=<branch>` (screenshot builds; or the worktree
@@ -613,6 +617,20 @@ never commit, push or create worktrees there without asking.
   scroll; a listing that took long waits twenty times as long, `list_took`); open folders and the shown file are saved per worktree
   (`WorktreeView::browser_dirs`, `browser_file`). Over 2 MB, binary
   (a NUL in the first 8000 bytes) and submodules show a note instead.
+  In a repository the file's bar also toggles blame and versions
+  (`app/files/versions.rs`, `sg_git::file_history`/`file_at`/`blame`).
+  Blame (`MOD-alt-b`): a column left of the code, painted in a `canvas`
+  level with the editor's rows as they are that frame (the editor's
+  `text_bounds()` already holds its scroll; wrap is off beside it): per
+  change its author and age, then its subject, a bar bluer the newer;
+  the working tree's text is blamed as read (`--contents -`), so lines
+  match. A click shows that commit's version; right click: the version
+  before, Open Commit in History, Copy Commit ID. Versions
+  (`MOD-alt-v`), Emacs' git-timemachine: a bar under the file's with
+  Older / Newer (`MOD-alt-[` / `MOD-alt-]`), a picker of every version
+  (`git log --follow`, newest first; the working tree's file is a step
+  only while it differs from its last commit) and the commit shown;
+  blame follows the version. Neither is saved.
 - **Pull requests and Issues plugins** (`app/pulls.rs`, `app/issues.rs`): a list
   (search bar, then "This worktree · n" / "All · n") whose row opens the
   item in the list's place, the panel's full width (`app/drill.rs`): the
