@@ -82,7 +82,8 @@ fn apply(appearance: Appearance, window: Option<&mut Window>, cx: &mut App) {
 
 /// Status colors readable as text and on filled buttons (WCAG AA, 4.5:1).
 /// gpui-kit's light ones are made for fills and fail as text ("+4", "fork
-/// point", errors): Tailwind's 700/600 shades instead. Its dark ones are
+/// point", errors): Tailwind's 700 shades instead (also as the sidebar's
+/// conversation titles, under the pointer too). Its dark ones are
 /// light, so white on a filled danger or success button fails: the
 /// button's text takes the background's color.
 pub fn readable_status_colors(colors: &mut ThemeColor, dark: bool) {
@@ -91,7 +92,7 @@ pub fn readable_status_colors(colors: &mut ThemeColor, dark: bool) {
         colors.success_foreground = colors.background;
     } else {
         colors.success = rgb(0x15803d).into();
-        colors.danger = rgb(0xdc2626).into();
+        colors.danger = rgb(0xb91c1c).into();
         colors.warning = rgb(0xb45309).into();
     }
 }

@@ -5,7 +5,7 @@
 
 mod groups;
 
-use super::projects::{ATTENTION_ORDER, Activity, project_name};
+use super::projects::{ATTENTION_ORDER, Activity, AttentionTarget, project_name};
 use super::tree_menus::{ConversationTarget, GroupChoice, WorktreeTarget};
 use super::*;
 use gpui_kit::component::menu::DropdownMenu as _;
@@ -93,6 +93,24 @@ fn main_counts(main: &WorktreeInfo, theme: &gpui_kit::component::Theme) -> AnyEl
 /// Where rows end, from the sidebar's right edge: a project's "+" icon, and
 /// under it the marks of its worktrees.
 const ROW_END: f32 = 16.;
+
+/// How long a spinner of the tree stays at one angle, and how many angles
+/// make a turn.
+const SPIN_STEP: std::time::Duration = std::time::Duration::from_millis(125);
+const SPIN_STEPS: u128 = 8;
+
+/// The tree's spinners (a conversation at work) turn a step at a time, by
+/// the clock: an animation would redraw the whole window every frame for
+/// as long as any agent works, which with many agents is always. Drawing
+/// one asks for the next step; a tick redraws only if one was drawn since
+/// the last, so the ticks stop once none shows.
+#[derive(Default)]
+pub(super) struct SpinnerClock {
+    /// A spinner was drawn since the last tick.
+    drawn: std::cell::Cell<bool>,
+    /// The ticks run.
+    ticking: std::cell::Cell<bool>,
+}
 
 /// The most urgent agent signal of a worktree or a project (needs approval,
 /// needs an answer, failed, unread, running), shown before the name: a blue
@@ -286,9 +304,10 @@ impl SuperGitApp {
                 .border_color(theme.sidebar_border)
         };
         // The app's name, only where all of it fits: in less room it wraps
-        // onto a second line, out of sight, rather than being cut short.
+        // onto a second line, out of sight, rather than being cut short. It
+        // takes its room before the counts beside it, so that they never
+        // make it come and go.
         let name = div()
-            .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
@@ -305,6 +324,10 @@ impl SuperGitApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("SuperGIT"),
             );
+        // Right of the name, by the buttons: how many conversations wait,
+        // have a result to read and work, the overview a long tree scrolls
+        // away. Empty while none does.
+        let counts = self.render_attention_counts(self.window_attention(cx), &theme, cx);
         // As tall as the rails are wide, like the worktree's header: their
         // lines meet. On macOS the sidebar reaches the window's top edge: the
         // window buttons sit at the row's left, and the row moves the window
@@ -322,6 +345,7 @@ impl SuperGitApp {
             .border_b_1()
             .border_color(theme.sidebar_border)
             .child(name)
+            .child(counts)
             .child(self.add_project_button(
                 square("add-project", IconName::Plus).tooltip(format!("Add a project ({MOD}-o)")),
                 cx,
@@ -358,6 +382,166 @@ impl SuperGitApp {
             // The radio at its foot, whatever project is open.
             .child(self.render_radio_widget(cx))
             .into_any_element()
+    }
+
+    /// The header's counts of the window's conversations in the three
+    /// states a long tree hides (`COUNT_GROUPS`): waiting for the user
+    /// (an approval, an answer), results not read yet (failed, finished),
+    /// working. Each is the mark of its most urgent state and a number;
+    /// a click opens the next conversation counted. They take the room
+    /// the name leaves, against its right end; those that do not fit wrap
+    /// onto a line out of sight, from the least urgent.
+    fn render_attention_counts(
+        &self,
+        attention: Vec<(Kind, Vec<AttentionTarget>)>,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chips = COUNT_GROUPS.into_iter().filter_map(|group| {
+            // `attention` is in ATTENTION_ORDER: the most urgent leads.
+            let counts: Vec<(Kind, usize)> = attention
+                .iter()
+                .filter(|(kind, _)| group.contains(kind))
+                .map(|(kind, targets)| (*kind, targets.len()))
+                .collect();
+            let &(lead, _) = counts.first()?;
+            let count: usize = counts.iter().map(|(_, count)| count).sum();
+            let color = attention_color(lead, theme);
+            let tooltip = attention_count_tooltip(&counts);
+            // Narrow: on macOS a 340px header keeps 116px for the name and
+            // them.
+            let chip = h_flex()
+                .id(SharedString::from(format!("attention-count-{lead:?}")))
+                .h(px(24.))
+                .px_1()
+                .gap(px(3.))
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|el| el.bg(theme.list_hover))
+                .child(match signal_icon(lead) {
+                    Some(icon) => Icon::new(icon).small().text_color(color).into_any_element(),
+                    // Working: the worktrees' dot, as wide as an icon.
+                    None => div()
+                        .size(px(8.))
+                        .mx(px(3.))
+                        .rounded_full()
+                        .bg(color)
+                        .into_any_element(),
+                })
+                // The color is the mark's; the number reads as text.
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.sidebar_foreground)
+                        .child(count.to_string()),
+                )
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .tooltip_show_delay(crate::TOOLTIP_DELAY)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_next_attention(group, window, cx);
+                }));
+            Some(h_flex().flex_none().h_full().pr_0p5().child(chip))
+        });
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            // Only an item after a line's first one can wrap.
+            .child(div().flex_none().h_full())
+            .children(chips)
+            .pr_1()
+            .into_any_element()
+    }
+
+    /// Open the next conversation in one of the states `kinds` after the
+    /// one on screen (the first when it is in none of them): the most
+    /// urgent state first, then the tree's order across the window's
+    /// projects. The header's counts and the "⋯" menu step through them.
+    pub(super) fn open_next_attention(
+        &mut self,
+        kinds: &[Kind],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<AttentionTarget> = self
+            .window_attention(cx)
+            .into_iter()
+            .filter(|(kind, _)| kinds.contains(kind))
+            .flat_map(|(_, targets)| targets)
+            .collect();
+        let shown = self.conversation_on_screen(cx);
+        let next = shown
+            .and_then(|(worktree, id)| {
+                targets
+                    .iter()
+                    .position(|target| target.worktree == worktree && target.conversation == id)
+            })
+            .map_or(0, |ix| (ix + 1) % targets.len());
+        let Some(target) = targets.into_iter().nth(next) else {
+            return;
+        };
+        // Selected in the tree, as after a click on its row.
+        self.tree_agent = Some(target.conversation.clone());
+        self.open_project_attention(
+            target.root,
+            target.worktree,
+            target.conversation,
+            target.provider,
+            window,
+            cx,
+        );
+    }
+
+    /// The angle a spinner of the tree is drawn at now, and the next step
+    /// asked for; `None` (still) when the system asks for less motion.
+    fn spinner_turn(&self, cx: &mut Context<Self>) -> Option<Radians> {
+        if cx.reduce_motion() {
+            return None;
+        }
+        let clock = &self.spinner;
+        clock.drawn.set(true);
+        if !clock.ticking.replace(true) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(SPIN_STEP).await;
+                    let more = this
+                        .update(cx, |this, cx| {
+                            let more = this.spinner.drawn.take();
+                            this.spinner.ticking.set(more);
+                            if more {
+                                cx.notify();
+                            }
+                            more
+                        })
+                        .unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let step = spin_epoch().elapsed().as_millis() / SPIN_STEP.as_millis() % SPIN_STEPS;
+        Some(radians(
+            step as f32 * std::f32::consts::TAU / SPIN_STEPS as f32,
+        ))
+    }
+
+    /// The worktree and id of the conversation on screen, if one is.
+    fn conversation_on_screen(&self, cx: &App) -> Option<(PathBuf, String)> {
+        if !self.chat_shown() {
+            return None;
+        }
+        let path = self.selected.as_deref()?;
+        let ix = self.active_chat.get(path).copied().unwrap_or(0);
+        let chat = self.chats.get(path)?.get(ix)?;
+        Some((path.to_path_buf(), chat.read(cx).local_id().to_string()))
     }
 
     /// A project's row and, unfolded, its worktrees.
@@ -999,10 +1183,17 @@ impl SuperGitApp {
     }
 
     /// One row per conversation under its worktree: the agent's mark (in its
-    /// colors while it works), the title, and the state's icon when it wants
-    /// the user. A click opens the conversation under the worktree's header.
-    /// `indent`: where the parent's name starts, so the marks line up under
-    /// it.
+    /// colors while it works), the title, and the state's mark. Its title
+    /// takes the state's color: waiting for an approval or an answer
+    /// (warning), failed (danger), an unread result (success), working
+    /// (blue); else it is muted. How loud a row is follows what it asks of
+    /// the user: waiting, failed or unread, its title is bold and a bar in
+    /// the state's color stands at the sidebar's edge (a column to scan for
+    /// in a long tree); working, a spinner. Its background stays the
+    /// sidebar's: names on a tint read worse. A click opens the
+    /// conversation under
+    /// the worktree's header. `indent`: where the parent's name starts, so
+    /// the marks line up under it.
     fn render_agent_rows(
         &self,
         info: &WorktreeInfo,
@@ -1015,12 +1206,12 @@ impl SuperGitApp {
         self.agents_in(scope, info, cx)
             .into_iter()
             .map(|agent| {
-                let state = if agent.working {
-                    Some(Kind::Running)
-                } else {
-                    Some(agent.kind)
-                        .filter(|kind| *kind != Kind::Idle && (kind.is_live() || agent.unread))
-                };
+                let state = agent.state();
+                let turn = (state == Some(Kind::Running))
+                    .then(|| self.spinner_turn(cx))
+                    .flatten();
+                let wants_user = state.is_some_and(wants_user);
+                let color = state.map(|kind| attention_color(kind, theme));
                 let mark = if agent.working {
                     crate::icons::agent_icon(agent.provider)
                 } else {
@@ -1055,6 +1246,7 @@ impl SuperGitApp {
                 let current = agent.title.clone();
                 let row = h_flex()
                     .id(SharedString::from(format!("agent-row-{}", agent.local_id)))
+                    .relative()
                     .h(px(AGENT_ROW))
                     .pl(px(indent))
                     .pr(px(ROW_END))
@@ -1070,6 +1262,9 @@ impl SuperGitApp {
                         } else {
                             theme.list_hover
                         })
+                    })
+                    .when_some(color.filter(|_| wants_user), |el, color| {
+                        el.child(attention_bar(color))
                     })
                     .when(!renaming, |row| {
                         row.tooltip(move |window, cx| {
@@ -1108,27 +1303,33 @@ impl SuperGitApp {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .when(agent.on_screen, |el| el.font_weight(FontWeight::MEDIUM))
-                            .text_color(if agent.working || agent.unread || agent.on_screen {
-                                theme.sidebar_foreground
-                            } else {
-                                theme.muted_foreground
+                            .map(|el| {
+                                if wants_user {
+                                    el.font_weight(FontWeight::SEMIBOLD)
+                                } else if agent.on_screen {
+                                    el.font_weight(FontWeight::MEDIUM)
+                                } else {
+                                    el
+                                }
+                            })
+                            // In its state's color; a selected row keeps
+                            // the foreground (status colors on the
+                            // selection's gray fall below AA), its bar and
+                            // mark still say the state.
+                            .text_color(match color {
+                                Some(color) if !agent.selected => color,
+                                _ if state.is_some() || agent.unread || agent.on_screen => {
+                                    theme.sidebar_foreground
+                                }
+                                _ => theme.muted_foreground,
                             })
                             .child(agent.title)
                             .into_any_element()
                     }))
-                    // Shapes, not only colors: a spinner-like ring while it
-                    // works, ! for an approval, ? for a question, ✓ done, ×
-                    // failed.
+                    // Shapes, not only colors: a spinner while it works, !
+                    // for an approval, ? for a question, ✓ done, × failed.
                     .when_some(state, |el, kind| {
-                        let icon = signal_icon(kind).unwrap_or(IconName::LoaderCircle);
-                        el.child(
-                            div().flex_none().child(
-                                Icon::new(icon)
-                                    .xsmall()
-                                    .text_color(attention_color(kind, theme)),
-                            ),
-                        )
+                        el.child(div().flex_none().child(state_mark(kind, turn, theme)))
                     });
                 self.conversation_menu(row, target, cx)
             })
@@ -1361,10 +1562,11 @@ impl SuperGitApp {
     /// terminal panel, appearance and refresh.
     fn app_menu_button(&self, button: Button, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.entity().downgrade();
-        let attention: Vec<(Kind, usize)> = ATTENTION_ORDER
+        // The header's counts, for the collapsed rail too.
+        let attention: Vec<(Kind, usize)> = self
+            .window_attention(cx)
             .into_iter()
-            .map(|kind| (kind, self.attention_count(kind, cx)))
-            .filter(|(_, count)| *count > 0)
+            .map(|(kind, targets)| (kind, targets.len()))
             .collect();
         let has_repo = self.project_open();
         button.dropdown_menu(move |mut menu, window, cx| {
@@ -1379,7 +1581,8 @@ impl SuperGitApp {
                             .child(label.clone())
                     })
                     .on_click(move |_, window, cx| {
-                        let _ = owner.update(cx, |this, cx| this.open_attention(kind, window, cx));
+                        let _ = owner
+                            .update(cx, |this, cx| this.open_next_attention(&[kind], window, cx));
                     }),
                 );
             }
@@ -1526,6 +1729,75 @@ fn signal_icon(kind: Kind) -> Option<IconName> {
     }
 }
 
+/// The user has something to do there: answer, approve, read a result.
+fn wants_user(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Approval | Kind::Question | Kind::Failed | Kind::Completed
+    )
+}
+
+/// A conversation's state at the end of its row: a spinner while it works
+/// (at `turn`, see `SpinnerClock`), its icon when it wants the user.
+fn state_mark(kind: Kind, turn: Option<Radians>, theme: &gpui_kit::component::Theme) -> AnyElement {
+    let color = attention_color(kind, theme);
+    let icon = Icon::new(signal_icon(kind).unwrap_or(IconName::LoaderCircle))
+        .small()
+        .text_color(color);
+    match turn {
+        Some(turn) => icon.transform(Transformation::rotate(turn)),
+        None => icon,
+    }
+    .into_any_element()
+}
+
+/// The moment the tree's spinners count their steps from.
+fn spin_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// The bar at the sidebar's left edge beside a row that wants the user:
+/// those of rows one under another join into one line.
+fn attention_bar(color: Hsla) -> impl IntoElement {
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(px(3.))
+        .bg(color)
+}
+
+/// The header's counts: the states a user managing many agents tells apart
+/// (waiting for them, results to read, at work), each the most urgent first.
+const COUNT_GROUPS: [&[Kind]; 3] = [
+    &[Kind::Approval, Kind::Question],
+    &[Kind::Failed, Kind::Completed],
+    &[Kind::Running],
+];
+
+/// What a count in the sidebar's header does, and what it counts.
+fn attention_count_tooltip(counts: &[(Kind, usize)]) -> String {
+    let action = match counts.first().map(|(kind, _)| *kind) {
+        Some(Kind::Approval | Kind::Question) => "Open the next conversation waiting for you",
+        Some(Kind::Failed | Kind::Completed) => "Open the next result not read yet",
+        _ => "Open the next conversation at work",
+    };
+    let plural = |count: usize| if count == 1 { "" } else { "s" };
+    let details: Vec<String> = counts
+        .iter()
+        .map(|&(kind, count)| match kind {
+            Kind::Approval => format!("{count} approval{}", plural(count)),
+            Kind::Question => format!("{count} question{}", plural(count)),
+            Kind::Failed => format!("{count} failed"),
+            Kind::Completed => format!("{count} finished"),
+            Kind::Running | Kind::Idle => format!("{count} working"),
+        })
+        .collect();
+    format!("{action} ({})", details.join(", "))
+}
+
 /// An item of the "⋯" menu: runs on the app and shows the action's shortcut.
 fn app_item(
     owner: &WeakEntity<SuperGitApp>,
@@ -1585,4 +1857,84 @@ struct AgentEntry {
     cwd: PathBuf,
     transcript: Option<PathBuf>,
     can_fork: bool,
+}
+
+impl AgentEntry {
+    /// What its row shows: an approval or a question it waits for (a live
+    /// chat stopped on one is still busy with its turn, `working`), then
+    /// the turn it works on, then a result not read yet.
+    fn state(&self) -> Option<Kind> {
+        match self.kind {
+            Kind::Approval | Kind::Question => Some(self.kind),
+            _ if self.working => Some(Kind::Running),
+            Kind::Running => Some(Kind::Running),
+            Kind::Completed | Kind::Failed if self.unread => Some(self.kind),
+            Kind::Idle | Kind::Completed | Kind::Failed => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's glob import brings its own `test` attribute.
+    use super::{AgentEntry, Kind, PathBuf, Provider, attention_count_tooltip};
+
+    fn entry(kind: Kind, unread: bool, working: bool) -> AgentEntry {
+        AgentEntry {
+            provider: Provider::default(),
+            title: String::new(),
+            local_id: String::new(),
+            kind,
+            unread,
+            working,
+            on_screen: false,
+            selected: false,
+            session_id: None,
+            cwd: PathBuf::new(),
+            transcript: None,
+            can_fork: false,
+        }
+    }
+
+    #[test]
+    fn a_row_says_what_its_turn_waits_for_before_that_it_works() {
+        // A live chat stopped on an approval or a question is still busy
+        // with its turn (`working`): the row shows what it waits for.
+        assert_eq!(
+            entry(Kind::Approval, true, true).state(),
+            Some(Kind::Approval)
+        );
+        assert_eq!(
+            entry(Kind::Question, true, true).state(),
+            Some(Kind::Question)
+        );
+        assert_eq!(
+            entry(Kind::Running, false, true).state(),
+            Some(Kind::Running)
+        );
+        // Busy in another process with an unread result here.
+        assert_eq!(
+            entry(Kind::Completed, true, true).state(),
+            Some(Kind::Running)
+        );
+        assert_eq!(
+            entry(Kind::Completed, true, false).state(),
+            Some(Kind::Completed)
+        );
+        assert_eq!(entry(Kind::Failed, true, false).state(), Some(Kind::Failed));
+        assert_eq!(entry(Kind::Completed, false, false).state(), None);
+        assert_eq!(entry(Kind::Idle, false, false).state(), None);
+    }
+
+    #[test]
+    fn a_count_names_what_it_counts() {
+        assert_eq!(
+            attention_count_tooltip(&[(Kind::Approval, 2), (Kind::Question, 1)]),
+            "Open the next conversation waiting for you (2 approvals, 1 question)"
+        );
+        assert_eq!(
+            attention_count_tooltip(&[(Kind::Failed, 1), (Kind::Completed, 3)]),
+            "Open the next result not read yet (1 failed, 3 finished)"
+        );
+    }
 }
