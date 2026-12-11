@@ -108,6 +108,19 @@ mod tests {
                 ),
                 ("border/background", c.border, c.background, NON_TEXT),
                 ("input/background", c.input, c.background, NON_TEXT),
+                // The sidebar's agent states: a conversation's title in its
+                // state's color (also its mark, the bar at the edge and the
+                // header's counts' marks), on the sidebar and under the
+                // pointer. A selected row's title keeps the foreground: on
+                // `sidebar_accent` the light status colors fall below AA.
+                ("warning/sidebar", c.warning, c.sidebar, TEXT),
+                ("danger/sidebar", c.danger, c.sidebar, TEXT),
+                ("success/sidebar", c.success, c.sidebar, TEXT),
+                ("blue/sidebar", c.blue, c.sidebar, TEXT),
+                ("warning/list_hover", c.warning, c.list_hover, TEXT),
+                ("danger/list_hover", c.danger, c.list_hover, TEXT),
+                ("success/list_hover", c.success, c.list_hover, TEXT),
+                ("blue/list_hover", c.blue, c.list_hover, TEXT),
             ] {
                 let r = ratio(fg, bg);
                 if r < min && !BELOW_AA.contains(&(name, pair)) {

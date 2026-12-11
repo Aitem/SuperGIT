@@ -691,10 +691,29 @@ never commit, push or create worktrees there without asking.
 - **Agents in the sidebar**: under each worktree, a row per conversation
   that has started (`sidebar.rs` `agents_in`: the live chats once the
   worktree was open, else the saved ones): the agent's mark (in its colors
-  while it works), the title, the state's icon; a click opens it
+  while it works), the title, the state's mark (`AgentEntry::state`: an
+  approval or a question before "working", which a live chat stopped on
+  one still is); a click opens it
   (`open_project_attention`) under the worktree's header. The tree has one
   selection: the conversation picked last in the tree (`tree_agent`) while
-  it is on screen, else the worktree.
+  it is on screen, else the worktree. A conversation's title takes its
+  state's color (waiting for an approval or an answer: warning, failed:
+  danger, an unread result: success, working: blue; else muted; a
+  selected row keeps the foreground, the light status colors fail AA on
+  the selection). Waiting, failed or unread also get a bar in that color
+  at the sidebar's left edge and a bold title; working a spinner; never a
+  tinted background (names read worse on it). Spinners turn a step at a time
+  (`SpinnerClock`, 8 redraws a second while one is drawn), never as a GPUI
+  animation: that redraws the whole window every frame for as long as any
+  agent works. The sidebar's header shows, right of the app's name (which
+  keeps its room first, so it never comes and goes with them), three counts
+  across the window's projects (`window_attention`, `COUNT_GROUPS`):
+  waiting for you, results not read yet, working, the least urgent dropped
+  first in a narrow header; a click opens the next one
+  (`open_next_attention`, also the "⋯" menu's items). A restart
+  forgets saved live states of every agent (`forget_live_states`);
+  `SUPERGIT_DEBUG_ATTENTION=keep` (screenshot builds) keeps them, to see
+  every state from a written `workspace.json`.
 - **Tree menus** (`app/tree_menus.rs`, right click): repository = main
   checkout (New Worktree…, New Group, new conversations,
   open/reveal/terminal, Copy Path, Remove from Projects), worktree (new

@@ -50,6 +50,16 @@ pub(super) struct Activity {
     pub(super) attention: Option<(Kind, usize, PathBuf, String, Provider)>,
 }
 
+/// A conversation that works or wants the user, wherever it is in the
+/// window's projects (see [`SuperGitApp::window_attention`]).
+#[derive(Clone)]
+pub(super) struct AttentionTarget {
+    pub(super) root: PathBuf,
+    pub(super) worktree: PathBuf,
+    pub(super) conversation: String,
+    pub(super) provider: Provider,
+}
+
 /// The title bar's order: the first needs the user most.
 pub(super) const ATTENTION_ORDER: [Kind; 5] = [
     Kind::Approval,
@@ -419,6 +429,92 @@ impl SuperGitApp {
     /// Exact activity of the project's native conversations: live ones, and
     /// saved ones (unread results) for worktrees not opened this run.
     pub(super) fn project_activity(&self, root: &Path, cx: &App) -> Activity {
+        let states = self.project_states(root, cx);
+        let agent =
+            self.project_chats(root)
+                .filter_map(|(_, chat)| match chat.read(cx).status() {
+                    sg_agents::chat::Status::NeedsPermission
+                    | sg_agents::chat::Status::NeedsInput => Some(AgentState::NeedsAttention),
+                    sg_agents::chat::Status::Working | sg_agents::chat::Status::Starting => {
+                        Some(AgentState::Working)
+                    }
+                    _ => None,
+                })
+                .min();
+        let attention = ATTENTION_ORDER.into_iter().find_map(|kind| {
+            let mut matching = states
+                .iter()
+                .filter(|(_, _, state, _)| wants_attention(kind, state));
+            let (path, id, _, provider) = matching.next()?;
+            Some((
+                kind,
+                matching.count() + 1,
+                path.clone(),
+                id.clone(),
+                *provider,
+            ))
+        });
+        Activity { agent, attention }
+    }
+
+    /// The conversations of every project in the window that work or want
+    /// the user, by kind in `ATTENTION_ORDER` (kinds with none left out):
+    /// what the sidebar's header counts. Each as `(project, worktree,
+    /// conversation id, its agent)`, in the tree's order of projects.
+    pub(super) fn window_attention(&self, cx: &App) -> Vec<(Kind, Vec<AttentionTarget>)> {
+        let states: Vec<(&PathBuf, _)> = self
+            .persisted
+            .projects
+            .roots
+            .iter()
+            .map(|root| {
+                // Only worktrees the project still lists, once it is read: a
+                // count must open what it counts.
+                let listed = if self.active_root() == Some(root.as_path()) {
+                    Some(&self.worktrees[..]).filter(|list| !list.is_empty())
+                } else {
+                    self.project_cache
+                        .get(root)
+                        .map(|cached| &cached.worktrees[..])
+                };
+                let mut states = self.project_states(root, cx);
+                if let Some(listed) = listed {
+                    states.retain(|(path, ..)| listed.iter().any(|info| info.path() == path));
+                }
+                (root, states)
+            })
+            .collect();
+        ATTENTION_ORDER
+            .into_iter()
+            .map(|kind| {
+                let targets = states
+                    .iter()
+                    .flat_map(|(root, states)| {
+                        states
+                            .iter()
+                            .filter(move |(_, _, state, _)| wants_attention(kind, state))
+                            .map(|(path, id, _, provider)| AttentionTarget {
+                                root: (*root).clone(),
+                                worktree: path.clone(),
+                                conversation: id.clone(),
+                                provider: *provider,
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                (kind, targets)
+            })
+            .filter(|(_, targets)| !targets.is_empty())
+            .collect()
+    }
+
+    /// The attention state of each native conversation of a project: live
+    /// ones, and the saved ones of worktrees not opened this run, as
+    /// `(worktree, conversation id, state, its agent)`.
+    fn project_states(
+        &self,
+        root: &Path,
+        cx: &App,
+    ) -> Vec<(PathBuf, String, crate::attention::Attention, Provider)> {
         let mut states: Vec<(PathBuf, String, crate::attention::Attention, Provider)> = self
             .project_chats(root)
             .map(|(path, chat)| {
@@ -446,31 +542,7 @@ impl SuperGitApp {
                 }));
             }
         }
-        let agent =
-            self.project_chats(root)
-                .filter_map(|(_, chat)| match chat.read(cx).status() {
-                    sg_agents::chat::Status::NeedsPermission
-                    | sg_agents::chat::Status::NeedsInput => Some(AgentState::NeedsAttention),
-                    sg_agents::chat::Status::Working | sg_agents::chat::Status::Starting => {
-                        Some(AgentState::Working)
-                    }
-                    _ => None,
-                })
-                .min();
-        let attention = ATTENTION_ORDER.into_iter().find_map(|kind| {
-            let mut matching = states
-                .iter()
-                .filter(|(_, _, state, _)| wants_attention(kind, state));
-            let (path, id, _, provider) = matching.next()?;
-            Some((
-                kind,
-                matching.count() + 1,
-                path.clone(),
-                id.clone(),
-                *provider,
-            ))
-        });
-        Activity { agent, attention }
+        states
     }
 
     /// Open the conversation behind a project's attention badge.

@@ -256,7 +256,8 @@ pub struct SuperGitApp {
     views_changed: HashSet<PathBuf>,
     notified: HashMap<String, u64>,
     pending_notification: Option<notifications::Target>,
-    attention_cursor: HashMap<Kind, usize>,
+    /// Turns the sidebar's spinners a step at a time (`sidebar::SpinnerClock`).
+    spinner: sidebar::SpinnerClock,
     base_inputs: HashMap<PathBuf, Entity<InputState>>,
     switcher_input: Entity<InputState>,
     switcher: Option<Switcher>,
@@ -529,7 +530,7 @@ impl SuperGitApp {
             views_changed: HashSet::new(),
             notified: HashMap::new(),
             pending_notification: None,
-            attention_cursor: HashMap::new(),
+            spinner: Default::default(),
             base_inputs: HashMap::new(),
             switcher_input,
             switcher: None,
@@ -2637,69 +2638,6 @@ impl SuperGitApp {
             .map(WorktreeInfo::name)
             .unwrap_or_else(|| projects::project_name(worktree));
         format!("{project} / {name}")
-    }
-
-    fn attention_entries(&self, kind: Kind, cx: &App) -> Vec<Entry> {
-        self.navigation_entries(cx)
-            .into_iter()
-            .filter(|entry| {
-                let Destination::Conversation(id) = &entry.destination else {
-                    return false;
-                };
-                let state = self
-                    .chats
-                    .get(&entry.path)
-                    .and_then(|chats| chats.iter().find(|chat| chat.read(cx).local_id() == id))
-                    .map(|chat| chat.read(cx).attention())
-                    .or_else(|| {
-                        self.repository_view()
-                            .conversations
-                            .get(&entry.path)
-                            .and_then(|chats| chats.iter().find(|chat| chat.local_id == *id))
-                            .map(|chat| &chat.attention)
-                    });
-                state.is_some_and(|state| state.kind == kind && (kind.is_live() || state.unread))
-            })
-            .collect()
-    }
-
-    fn attention_count(&self, kind: Kind, cx: &App) -> usize {
-        self.worktrees
-            .iter()
-            .map(|info| {
-                if let Some(chats) = self.chats.get(info.path()) {
-                    chats
-                        .iter()
-                        .filter(|chat| {
-                            let state = chat.read(cx).attention();
-                            state.kind == kind && (kind.is_live() || state.unread)
-                        })
-                        .count()
-                } else {
-                    self.repository_view()
-                        .conversations
-                        .get(info.path())
-                        .into_iter()
-                        .flatten()
-                        .filter(|chat| native_provider(&chat.provider))
-                        .filter(|chat| {
-                            chat.attention.kind == kind && (kind.is_live() || chat.attention.unread)
-                        })
-                        .count()
-                }
-            })
-            .sum()
-    }
-
-    fn open_attention(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        let entries = self.attention_entries(kind, cx);
-        if entries.is_empty() {
-            return;
-        }
-        let cursor = self.attention_cursor.entry(kind).or_default();
-        let entry = entries[*cursor % entries.len()].clone();
-        *cursor += 1;
-        self.open_destination(entry, window, cx);
     }
 
     pub fn open_notification(
