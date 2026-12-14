@@ -43,12 +43,15 @@ struct Window {
     state: Option<State>,
     /// The branches' checkboxes, by tag.
     branches: Vec<String>,
+    /// The scrollback pop-up's items, in lines.
+    scrollback_choices: Vec<usize>,
 }
 
 struct Controls {
     appearance: Retained<NSSegmentedControl>,
     version: Retained<NSTextField>,
     agent_view: Retained<NSSegmentedControl>,
+    scrollback: Retained<NSPopUpButton>,
     prompt: Retained<NSTextView>,
     prompt_default: Retained<NSButton>,
     prompt_none: Retained<NSButton>,
@@ -121,6 +124,20 @@ define_class!(
                 .and_then(|ix| VIEWS.get(ix))
             {
                 send(Event::AgentView(view));
+            }
+        }
+
+        #[unsafe(method(scrollbackChanged:))]
+        fn scrollback_changed(&self, sender: &NSPopUpButton) {
+            let picked = usize::try_from(sender.indexOfSelectedItem())
+                .ok()
+                .and_then(|ix| {
+                    WINDOW.with_borrow(|window| {
+                        window.as_ref()?.scrollback_choices.get(ix).copied()
+                    })
+                });
+            if let Some(lines) = picked {
+                send(Event::TerminalScrollback(lines));
             }
         }
 
@@ -379,6 +396,22 @@ pub(super) fn update(state: &State) {
             &c.agent_view,
             VIEWS.iter().position(|v| *v == state.agent_view),
         );
+        let choices = super::super::scrollback_choices(state.terminal_scrollback);
+        if choices != window.scrollback_choices {
+            c.scrollback.removeAllItems();
+            for &lines in &choices {
+                c.scrollback
+                    .addItemWithTitle(&NSString::from_str(&super::super::scrollback_label(lines)));
+            }
+            window.scrollback_choices = choices;
+        }
+        if let Some(ix) = window
+            .scrollback_choices
+            .iter()
+            .position(|&lines| lines == state.terminal_scrollback)
+        {
+            c.scrollback.selectItemAtIndex(ix as NSInteger);
+        }
         for (ix, popup) in c.sounds.iter().enumerate() {
             let tag = state.sounds[ix]
                 .as_deref()
@@ -546,6 +579,14 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
 
     // Agents.
     let agent_view = segmented(&["Chat", "Terminal"], sel!(agentViewChanged:), t, mtm);
+    // Its items come with the first state (`update`).
+    let scrollback =
+        NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+    // SAFETY: the target implements `scrollbackChanged:`, taking the sender.
+    unsafe {
+        scrollback.setTarget(Some(t));
+        scrollback.setAction(Some(sel!(scrollbackChanged:)));
+    }
     let (prompt_scroll, prompt) = text_view(COLUMN, 180., true, mtm);
     prompt.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     let prompt_default = button("Default", sel!(promptDefault:), t, mtm);
@@ -564,6 +605,8 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
                     mtm,
                 ),
             ],
+            [&label("Terminal scrollback:", mtm), &scrollback],
+            [&empty(mtm), &note(super::super::SCROLLBACK_NOTE, mtm)],
             [&label("Initial prompt:", mtm), &prompt_scroll],
             [&empty(mtm), &prompt_buttons],
             [
@@ -746,6 +789,7 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
             appearance,
             version,
             agent_view,
+            scrollback,
             prompt,
             prompt_default,
             prompt_none,
@@ -767,6 +811,7 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
         },
         state: None,
         branches: Vec::new(),
+        scrollback_choices: Vec::new(),
     }
 }
 

@@ -208,6 +208,16 @@ launches the TUI with nothing typed in. Design notes: docs/EMBEDDED_TERMINAL.md.
   theme's mono font. Colors stay the app's. `cmd-=`/`cmd-+`, `cmd--`,
   `cmd-0` in the `Terminal` context (and its right-click menu) step the
   size of every terminal by 1 pt (6–72), saved as `terminal_font_size`.
+- Scrollback: Settings ▸ Agents ▸ Terminal scrollback (1,000 to 1,000,000
+  lines; `settings.json` `terminal_scrollback`, absent =
+  `sg_terminal::DEFAULT_SCROLLBACK`, 100,000), every terminal, open ones
+  at once (`terminal::Scrollback` global). `Terminal::set_scrollback`
+  sets Ghostty's line limit and lifts its byte limit: that one defaults
+  to 10 KB, rounded up to a page, and cut history to a few hundred
+  lines. Lines cost ~1–1.7 KB raw (120–200 columns); a view compresses
+  its history as Ghostty does (`compress_when_idle`: once the
+  scrollback's `Activity` holds 250 ms, one incremental step a
+  millisecond), about tenfold: 100,000 lines of code ≈ 10 MB.
 - Terminal panel (`app/terminal_panel.rs`): `cmd-j` / View ▸ Toggle
   Terminal / the status bar's Terminal button / the sidebar's "⋯" menu show
   the user's shell under the review, one per worktree in its folder; shells
