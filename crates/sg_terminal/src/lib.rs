@@ -11,6 +11,7 @@ pub mod term;
 pub use keys::KeyInput;
 pub use pty::{Pty, PtyEvent, Size, Spawn};
 pub use term::{
-    BlockedOn, Colors, Cursor, CursorShape, Effects, MouseAction, MouseButton, MouseInput,
-    Notification, ProgramState, Rgb, Run, Screen, Scroll, Terminal, UnderlineStyle,
+    Activity, BlockedOn, Colors, Cursor, CursorShape, DEFAULT_SCROLLBACK, Effects, MouseAction,
+    MouseButton, MouseInput, Notification, ProgramState, Rgb, Run, Screen, Scroll, Terminal,
+    UnderlineStyle,
 };

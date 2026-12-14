@@ -34,8 +34,16 @@ use libghostty_vt::terminal::ScrollViewport;
 use crate::keys::{KeyInput, logical_key};
 use crate::pty::Size;
 
-/// Lines kept above the screen.
-const SCROLLBACK: usize = 10_000;
+/// Lines a terminal keeps above the screen unless told otherwise
+/// ([`Terminal::set_scrollback`]). Idle history compresses about tenfold
+/// ([`Terminal::compress_step`]): 100,000 lines of code take ~10 MB
+/// instead of 100–170 MB (120–200 columns).
+pub const DEFAULT_SCROLLBACK: usize = 100_000;
+
+/// Changes whenever the scrollback changes shape (new lines, a viewport
+/// scroll, a resize, trimming): a host compresses once it has held a while.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activity(libghostty_vt::terminal::CompressionActivity);
 
 /// An sRGB color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -369,7 +377,6 @@ fn clean_text(bytes: &[u8]) -> String {
 impl Terminal {
     pub fn new(size: Size, colors: &Colors) -> Result<Self> {
         let mut vt = libghostty_vt::Terminal::new(size.cols.max(1), size.rows.max(1))?;
-        vt.set_scrollback_max_lines(Some(SCROLLBACK))?;
         let shared = Rc::new(Shared::default());
         shared.size.set(size);
         let reply = Rc::clone(&shared);
@@ -468,9 +475,39 @@ impl Terminal {
             mouse: mouse::Encoder::new()?,
             mouse_event: mouse::Event::new()?,
         };
+        terminal.set_scrollback(DEFAULT_SCROLLBACK)?;
         terminal.apply_colors()?;
         terminal.resize(size)?;
         Ok(terminal)
+    }
+
+    /// Keep about `lines` lines of history above the screen (a wrapped line
+    /// counts once per row). Lowering it drops the oldest at once. Ghostty
+    /// drops whole pages, so the count is off by up to a page (a few
+    /// hundred lines).
+    pub fn set_scrollback(&mut self, lines: usize) -> Result<()> {
+        // The line limit alone decides: Ghostty's byte limit defaults to
+        // 10 KB (one page, a few hundred lines) and is reached first.
+        self.vt
+            .set_scrollback_max_bytes(Some(usize::MAX))?
+            .set_scrollback_max_lines(Some(lines))?;
+        Ok(())
+    }
+
+    /// See [`Activity`]; none where compression is unsupported.
+    pub fn activity(&self) -> Option<Activity> {
+        self.vt.compression_activity().ok().map(Activity)
+    }
+
+    /// One short, bounded step of compressing the history (as Ghostty does
+    /// once a terminal has been quiet for a moment); true while more work
+    /// remains. Compressed history reads back transparently.
+    pub fn compress_step(&mut self) -> bool {
+        matches!(
+            self.vt
+                .compress(libghostty_vt::terminal::CompressionMode::Incremental),
+            Ok(libghostty_vt::terminal::CompressionResult::Pending)
+        )
     }
 
     /// Process program output.

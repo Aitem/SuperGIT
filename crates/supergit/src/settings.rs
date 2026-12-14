@@ -116,6 +116,9 @@ pub struct Settings {
     /// The embedded terminal's font size in points, picked with `cmd-+` /
     /// `cmd--`; none: Ghostty's (`cmd-0`).
     pub terminal_font_size: Option<f32>,
+    /// Lines each embedded terminal (agent TUIs, the terminal panel) keeps
+    /// above its screen; none: `sg_terminal::DEFAULT_SCROLLBACK`.
+    pub terminal_scrollback: Option<usize>,
     /// The whole app's zoom, picked with `cmd-+` / `cmd--` (1 = actual
     /// size); none: actual size (`cmd-0`).
     pub zoom: Option<f32>,
@@ -167,6 +170,18 @@ impl Settings {
             .map_or(crate::radio::DEFAULT_VOLUME, |volume| {
                 volume.clamp(0., 100.)
             })
+    }
+
+    /// The terminals' scrollback in effect, in lines.
+    pub fn terminal_scrollback(&self) -> usize {
+        self.terminal_scrollback
+            .unwrap_or(sg_terminal::DEFAULT_SCROLLBACK)
+    }
+
+    /// Pick the scrollback. The default is stored as none, so a later
+    /// default reaches it.
+    pub fn set_terminal_scrollback(&mut self, lines: usize) {
+        self.terminal_scrollback = (lines != sg_terminal::DEFAULT_SCROLLBACK).then_some(lines);
     }
 
     /// The initial prompt's template in effect.
@@ -282,6 +297,18 @@ mod tests {
         s.set_sound(true, Some(crate::sound::default(true)));
         assert_eq!(s.sound_approvals, None);
         assert_eq!(s.sound(false), Some(crate::sound::default(false)));
+    }
+
+    #[test]
+    fn scrollback_defaults_and_leaves_the_default_unstored() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.terminal_scrollback(), sg_terminal::DEFAULT_SCROLLBACK);
+        let mut s: Settings = serde_json::from_str(r#"{"terminal_scrollback":250000}"#).unwrap();
+        assert_eq!(s.terminal_scrollback(), 250_000);
+        s.set_terminal_scrollback(sg_terminal::DEFAULT_SCROLLBACK);
+        assert_eq!(s.terminal_scrollback, None);
+        s.set_terminal_scrollback(1_000);
+        assert_eq!(s.terminal_scrollback(), 1_000);
     }
 
     #[test]
