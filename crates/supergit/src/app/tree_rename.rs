@@ -3,7 +3,7 @@
 //! selected; Return or a click elsewhere keeps the name, Escape leaves it as
 //! it was. An empty name gives a conversation the agent's own title back
 //! and leaves a group's as it was. The names are SuperGIT's
-//! (`SavedConversation::name`, `WorktreeGroup::name`): the agent's
+//! (`SavedConversation::name`, `TreeGroup::name`): the agent's
 //! transcript is left alone.
 
 use super::*;
@@ -15,7 +15,7 @@ enum Target {
         worktree: PathBuf,
         local_id: String,
     },
-    /// A group of `root`'s worktrees.
+    /// A group in `root`'s tree.
     Group { root: PathBuf, id: u64 },
 }
 

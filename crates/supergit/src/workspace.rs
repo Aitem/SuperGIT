@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 mod groups;
-pub use groups::WorktreeGroup;
+pub use groups::{Member, TreeGroup};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WindowRect {
@@ -67,6 +67,9 @@ pub struct WorktreeView {
     /// The Files panel: the folders open in its tree (their paths).
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub browser_dirs: std::collections::BTreeSet<String>,
+    /// The sidebar hides its conversations under its row (its chevron).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub conversations_folded: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -155,10 +158,10 @@ pub struct RepositoryView {
     /// What the review panel shows, or shows again when it opens.
     #[serde(deserialize_with = "review_tab_or_history")]
     pub review_tab: ReviewTab,
-    /// The sidebar's groups of this project's worktrees, in the tree's
-    /// order (`groups.rs`).
+    /// The sidebar's groups of this project's worktrees and conversations,
+    /// in the tree's order (`groups.rs`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<WorktreeGroup>,
+    pub groups: Vec<TreeGroup>,
 }
 
 /// A panel this version does not know (an older or newer one's) reads as

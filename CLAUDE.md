@@ -687,23 +687,34 @@ never commit, push or create worktrees there without asking.
   does (`NAME_START`): the main checkout's conversation marks and the
   linked worktrees' status dots under its first letter, then each
   worktree's type icon (a branch, a house for `main`/`master`) with its
-  conversations' marks under it.
+  conversations' marks under it. A worktree's row ends in a chevron, under
+  the project's, that folds its conversations
+  (`WorktreeView::conversations_folded`); rows without conversations keep
+  its place empty.
   A project scrolled past keeps its row pinned at the tree's top
   (`sticky::pinned_child` on the tree's `ScrollHandle`; GPUI has no
   `position: sticky`), until the next project's row pushes it away.
-- **Worktree groups** (`app/sidebar/groups.rs`, `workspace/groups.rs`):
-  the user's groups of a project's worktrees ("Review pending"), saved
-  per repository (`RepositoryView::groups`: id, name, folded, worktree
-  paths; one group per worktree at most). The tree draws the worktrees in
-  no group under the project's row, then each group (a header like
-  Completed's: chevron, name · count, folded the most urgent signal of
-  its worktrees), then Completed, which takes completed worktrees from
-  their groups (they come back when active again); Git's order inside
-  each. Drag a worktree row onto a group (anywhere in its section) to put
-  it there, onto the project's top section to take it out; drag a
-  group's header onto another group to reorder (`DraggedWorktree`,
-  `DraggedGroup`, drops only within one project). Changes to a project
-  that is not open are saved too (`change_view` → `views_changed`).
+- **Groups** (`app/sidebar/groups.rs`, `workspace/groups.rs`): the
+  user's groups of a project's worktrees and conversations ("Review
+  pending"), saved per repository (`RepositoryView::groups`: `TreeGroup`
+  with id, name, folded, worktree paths and conversations as (worktree
+  path, `local_id`); a `Member` is in one group at most). The tree draws
+  the worktrees in no group under the project's row, then each group (a
+  header like Completed's: chevron, name · count, folded the most urgent
+  signal of what it holds; then its conversations in the order they came,
+  each naming its worktree after the title, then its worktrees in Git's
+  order), then Completed, which takes completed worktrees from their
+  groups (they come back when active again); a grouped conversation stays
+  in its group whatever its worktree does. A conversation in a group no
+  longer shows under its worktree (the main checkout's too). Drag a
+  worktree's or a conversation's row onto a group (anywhere in its
+  section) to put it there, onto the project's top section to take it
+  out; drag a group's header onto another group to reorder
+  (`DraggedMember`, `DraggedGroup`, drops only within one project).
+  Closing a conversation or deleting its worktree takes it out of its
+  group. Folder projects have groups too, of their conversations. Changes
+  to a project that is not open are saved too (`change_view` →
+  `views_changed`).
 - **Folder projects**: a folder in no repository (`sg_git::Repo::find`
   → `None`: no `.git` in or above it, decided from files, not Git's
   translated messages) opens as `model::Project::Folder`: `self.folder`
@@ -750,8 +761,9 @@ never commit, push or create worktrees there without asking.
   open/reveal/terminal, Copy Path, Remove from Projects), worktree (new
   conversations, Rebase, open, copy path/branch, Move to Group ▸, Keep
   Active, Delete Worktree… → the cleanup preview), group (Rename…, Move
-  Up / Down, Delete Group: its worktrees stay), conversation (Rename…, Fork, Mark as Read, copy session id / resume
-  command, reveal transcript, Close). Rows of a project that is not open get only
+  Up / Down, Delete Group: what it held stays), conversation (Rename…,
+  Fork, Mark as Read, copy session id / resume command, reveal
+  transcript, Move to Group ▸, Close). Rows of a project that is not open get only
   what needs no open project. Close stops the agent and drops the row; the
   transcript stays where the agent keeps it. Fork: `ChatSession::fork_seed` →
   `restore` with `fork_from` = the original's id; it shows that history and
