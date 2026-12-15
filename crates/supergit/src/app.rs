@@ -74,7 +74,7 @@ use crate::notifications;
 use crate::settings::DiffLayout;
 use crate::switcher::{self, Destination, Entry};
 use crate::workspace::{
-    self, RepositoryView, ReviewPosition, ReviewTab, WindowRect, WorktreeGroup,
+    self, Member, RepositoryView, ReviewPosition, ReviewTab, TreeGroup, WindowRect,
 };
 use crate::zoom::{self, px};
 

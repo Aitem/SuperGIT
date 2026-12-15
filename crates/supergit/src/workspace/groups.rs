@@ -1,7 +1,9 @@
-//! Groups the user makes in the sidebar to sort a project's worktrees
-//! ("Review pending", "In progress", "Low priority"). Saved per repository,
-//! in the order the tree shows them; a worktree belongs to one group at
-//! most, by its path. Worktrees keep Git's order inside a group.
+//! Groups the user makes in the sidebar to sort a project's worktrees and
+//! conversations ("Review pending", "In progress", "Low priority"). Saved
+//! per repository, in the order the tree shows them; a worktree belongs to
+//! one group at most, by its path, and so does a conversation, by its
+//! worktree's path and its id. Worktrees keep Git's order inside a group,
+//! conversations the order they were put there.
 
 use std::path::{Path, PathBuf};
 
@@ -14,23 +16,62 @@ const NEW_GROUP: &str = "New Group";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
-pub struct WorktreeGroup {
+pub struct TreeGroup {
     /// Stays the same while the group is renamed or moved: menus and drags
     /// name it by this.
     pub id: u64,
     pub name: String,
-    /// Folded, the tree hides its worktrees.
+    /// Folded, the tree hides what it holds.
     pub folded: bool,
     /// Its worktrees' paths.
     pub worktrees: Vec<PathBuf>,
+    /// Its conversations: the tree shows them here, not under their
+    /// worktrees.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conversations: Vec<GroupedConversation>,
+}
+
+/// A conversation in a group: its worktree's path and its SuperGIT id
+/// (`SavedConversation::local_id`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(default)]
+pub struct GroupedConversation {
+    pub worktree: PathBuf,
+    pub id: String,
+}
+
+/// What a group holds: a worktree (its conversations come along under it),
+/// or one conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Member {
+    Worktree(PathBuf),
+    Conversation(GroupedConversation),
+}
+
+impl Member {
+    pub fn conversation(worktree: &Path, id: &str) -> Self {
+        Self::Conversation(GroupedConversation {
+            worktree: worktree.to_path_buf(),
+            id: id.to_string(),
+        })
+    }
+}
+
+impl TreeGroup {
+    fn holds(&self, member: &Member) -> bool {
+        match member {
+            Member::Worktree(path) => self.worktrees.contains(path),
+            Member::Conversation(conversation) => self.conversations.contains(conversation),
+        }
+    }
 }
 
 impl RepositoryView {
-    pub fn group(&self, id: u64) -> Option<&WorktreeGroup> {
+    pub fn group(&self, id: u64) -> Option<&TreeGroup> {
         self.groups.iter().find(|group| group.id == id)
     }
 
-    fn group_mut(&mut self, id: u64) -> Option<&mut WorktreeGroup> {
+    fn group_mut(&mut self, id: u64) -> Option<&mut TreeGroup> {
         self.groups.iter_mut().find(|group| group.id == id)
     }
 
@@ -42,9 +83,30 @@ impl RepositoryView {
             .map(|group| group.id)
     }
 
-    /// A new group after the others, holding `worktree` if one is given;
-    /// its id. Named "New Group", numbered when that name is taken.
-    pub fn add_group(&mut self, worktree: Option<&Path>) -> u64 {
+    /// The group holding conversation `id` of the worktree at `worktree`.
+    pub fn conversation_group(&self, worktree: &Path, id: &str) -> Option<u64> {
+        self.groups
+            .iter()
+            .find(|group| {
+                group
+                    .conversations
+                    .iter()
+                    .any(|known| known.worktree == worktree && known.id == id)
+            })
+            .map(|group| group.id)
+    }
+
+    /// The group holding `member`.
+    pub fn member_group(&self, member: &Member) -> Option<u64> {
+        self.groups
+            .iter()
+            .find(|group| group.holds(member))
+            .map(|group| group.id)
+    }
+
+    /// A new group after the others, holding `member` if one is given; its
+    /// id. Named "New Group", numbered when that name is taken.
+    pub fn add_group(&mut self, member: Option<&Member>) -> u64 {
         let id = self.groups.iter().map(|group| group.id).max().unwrap_or(0) + 1;
         let taken = |name: &str| self.groups.iter().any(|group| group.name == name);
         let name = (1..)
@@ -57,28 +119,38 @@ impl RepositoryView {
             })
             .find(|name| !taken(name))
             .unwrap_or_else(|| NEW_GROUP.to_string());
-        self.groups.push(WorktreeGroup {
+        self.groups.push(TreeGroup {
             id,
             name,
             ..Default::default()
         });
-        if let Some(path) = worktree {
-            self.move_to_group(path, Some(id));
+        if let Some(member) = member {
+            self.move_to_group(member, Some(id));
         }
         id
     }
 
-    /// Put the worktree at `path` into group `id`, or into none; false when
-    /// nothing changed (it is there already, the group is gone).
-    pub fn move_to_group(&mut self, path: &Path, id: Option<u64>) -> bool {
-        if self.group_of(path) == id || id.is_some_and(|id| self.group(id).is_none()) {
+    /// Put `member` into group `id`, or into none; false when nothing
+    /// changed (it is there already, the group is gone).
+    pub fn move_to_group(&mut self, member: &Member, id: Option<u64>) -> bool {
+        if self.member_group(member) == id || id.is_some_and(|id| self.group(id).is_none()) {
             return false;
         }
         for group in &mut self.groups {
-            group.worktrees.retain(|known| known != path);
+            match member {
+                Member::Worktree(path) => group.worktrees.retain(|known| known != path),
+                Member::Conversation(conversation) => {
+                    group.conversations.retain(|known| known != conversation)
+                }
+            }
         }
         if let Some(group) = id.and_then(|id| self.group_mut(id)) {
-            group.worktrees.push(path.to_path_buf());
+            match member {
+                Member::Worktree(path) => group.worktrees.push(path.clone()),
+                Member::Conversation(conversation) => {
+                    group.conversations.push(conversation.clone())
+                }
+            }
         }
         true
     }
@@ -95,8 +167,8 @@ impl RepositoryView {
         }
     }
 
-    /// Remove group `id`; its worktrees are in no group again.
-    pub fn delete_group(&mut self, id: u64) -> Option<WorktreeGroup> {
+    /// Remove group `id`; what it held is in no group again.
+    pub fn delete_group(&mut self, id: u64) -> Option<TreeGroup> {
         let ix = self.groups.iter().position(|group| group.id == id)?;
         Some(self.groups.remove(ix))
     }
@@ -137,25 +209,30 @@ impl RepositoryView {
         true
     }
 
-    /// Keep in groups only the worktrees `exists` still knows (a worktree
-    /// removed outside SuperGIT must not bring a new one at its path into
-    /// its group); true when one went.
+    /// Keep in groups only the worktrees `exists` still knows, and their
+    /// conversations (a worktree removed outside SuperGIT must not bring a
+    /// new one at its path into its group); true when one went.
     pub fn retain_grouped(&mut self, exists: impl Fn(&Path) -> bool) -> bool {
         let mut changed = false;
         for group in &mut self.groups {
-            let before = group.worktrees.len();
+            let before = (group.worktrees.len(), group.conversations.len());
             group.worktrees.retain(|path| exists(path));
-            changed |= group.worktrees.len() != before;
+            group
+                .conversations
+                .retain(|conversation| exists(&conversation.worktree));
+            changed |= (group.worktrees.len(), group.conversations.len()) != before;
         }
         changed
     }
 
-    /// Ids unique and not zero, a worktree in its first group only, a name
-    /// for every group (the file may have been edited by hand).
+    /// Ids unique and not zero, a worktree or a conversation in its first
+    /// group only, a name for every group (the file may have been edited by
+    /// hand).
     pub(super) fn sanitize_groups(&mut self) {
         let mut ids = std::collections::HashSet::new();
         let mut next = self.groups.iter().map(|group| group.id).max().unwrap_or(0);
         let mut seen = std::collections::HashSet::new();
+        let mut seen_conversations = std::collections::HashSet::new();
         for group in &mut self.groups {
             if group.id == 0 || !ids.insert(group.id) {
                 next += 1;
@@ -167,6 +244,9 @@ impl RepositoryView {
                 group.name = "Group".into();
             }
             group.worktrees.retain(|path| seen.insert(path.clone()));
+            group.conversations.retain(|conversation| {
+                !conversation.id.is_empty() && seen_conversations.insert(conversation.clone())
+            });
         }
     }
 }
@@ -182,30 +262,70 @@ mod tests {
             .collect()
     }
 
+    fn worktree(path: &str) -> Member {
+        Member::Worktree(PathBuf::from(path))
+    }
+
     #[test]
     fn new_groups_get_free_names_and_take_a_worktree_from_its_group() {
         let mut view = RepositoryView::default();
         let a = Path::new("/w/a");
-        let review = view.add_group(Some(a));
+        let review = view.add_group(Some(&worktree("/w/a")));
         let progress = view.add_group(None);
         assert_eq!(names(&view), ["New Group", "New Group 2"]);
         assert_eq!(view.group_of(a), Some(review));
 
-        assert!(view.move_to_group(a, Some(progress)));
-        assert!(!view.move_to_group(a, Some(progress)));
-        assert!(!view.move_to_group(a, Some(99)), "no such group");
+        assert!(view.move_to_group(&worktree("/w/a"), Some(progress)));
+        assert!(!view.move_to_group(&worktree("/w/a"), Some(progress)));
+        assert!(
+            !view.move_to_group(&worktree("/w/a"), Some(99)),
+            "no such group"
+        );
         assert_eq!(view.group_of(a), Some(progress));
         assert!(view.group(review).unwrap().worktrees.is_empty());
 
-        assert!(view.move_to_group(a, None));
+        assert!(view.move_to_group(&worktree("/w/a"), None));
         assert_eq!(view.group_of(a), None);
+    }
+
+    #[test]
+    fn a_conversation_joins_a_group_apart_from_its_worktree() {
+        let mut view = RepositoryView::default();
+        let a = Path::new("/w/a");
+        let chat = Member::conversation(a, "draft-1");
+        let review = view.add_group(Some(&worktree("/w/a")));
+        let later = view.add_group(Some(&chat));
+        assert_eq!(view.group_of(a), Some(review), "the worktree stays");
+        assert_eq!(view.conversation_group(a, "draft-1"), Some(later));
+        assert_eq!(view.conversation_group(a, "draft-2"), None);
+        assert_eq!(
+            view.conversation_group(Path::new("/w/b"), "draft-1"),
+            None,
+            "ids are the worktree's"
+        );
+
+        assert!(view.move_to_group(&chat, Some(review)));
+        assert!(!view.move_to_group(&chat, Some(review)));
+        assert_eq!(view.member_group(&chat), Some(review));
+        assert!(view.group(later).unwrap().conversations.is_empty());
+        assert_eq!(view.group(review).unwrap().worktrees.len(), 1);
+
+        assert!(view.move_to_group(&chat, None));
+        assert_eq!(view.conversation_group(a, "draft-1"), None);
+        assert_eq!(view.group_of(a), Some(review));
+
+        // A deleted group lets its conversations go back to their worktrees.
+        view.move_to_group(&chat, Some(later));
+        let deleted = view.delete_group(later).unwrap();
+        assert_eq!(deleted.conversations.len(), 1);
+        assert_eq!(view.conversation_group(a, "draft-1"), None);
     }
 
     #[test]
     fn renaming_keeps_the_name_when_blank_and_ids_survive_deletes() {
         let mut view = RepositoryView::default();
         let first = view.add_group(None);
-        let second = view.add_group(Some(Path::new("/w/b")));
+        let second = view.add_group(Some(&worktree("/w/b")));
         assert!(view.rename_group(first, "  Review pending "));
         assert!(!view.rename_group(first, "   "));
         assert_eq!(view.group(first).unwrap().name, "Review pending");
@@ -243,8 +363,12 @@ mod tests {
     fn saved_groups_load_repaired_and_drop_removed_worktrees() {
         let mut view: RepositoryView = serde_json::from_str(
             r#"{"groups":[
-                {"id":3,"name":"Review","worktrees":["/w/a","/w/b"]},
-                {"id":3,"name":" ","worktrees":["/w/a","/w/c"],"folded":true},
+                {"id":3,"name":"Review","worktrees":["/w/a","/w/b"],
+                 "conversations":[{"worktree":"/w/b","id":"draft-1"},
+                                  {"worktree":"/w/c","id":""}]},
+                {"id":3,"name":" ","worktrees":["/w/a","/w/c"],"folded":true,
+                 "conversations":[{"worktree":"/w/b","id":"draft-1"},
+                                  {"worktree":"/w/c","id":"draft-2"}]},
                 {"name":"Later"}
             ]}"#,
         )
@@ -255,14 +379,34 @@ mod tests {
         assert_eq!(names(&view), ["Review", "Group", "Later"]);
         assert_eq!(view.groups[1].worktrees, [PathBuf::from("/w/c")]);
         assert!(view.groups[1].folded);
+        assert_eq!(
+            view.groups[0].conversations,
+            [GroupedConversation {
+                worktree: "/w/b".into(),
+                id: "draft-1".into()
+            }],
+            "no conversation without an id"
+        );
+        assert_eq!(view.groups[1].conversations.len(), 1, "first group only");
 
+        // A worktree that is gone takes its conversations out too.
         assert!(view.retain_grouped(|path| path != Path::new("/w/b")));
         assert!(!view.retain_grouped(|_| true));
         assert_eq!(view.groups[0].worktrees, [PathBuf::from("/w/a")]);
+        assert!(view.groups[0].conversations.is_empty());
+        assert_eq!(
+            view.conversation_group(Path::new("/w/c"), "draft-2"),
+            Some(4)
+        );
 
         let empty: RepositoryView = serde_json::from_str("{}").unwrap();
         assert!(empty.groups.is_empty());
         let json = serde_json::to_string(&RepositoryView::default()).unwrap();
         assert!(!json.contains("groups"), "no groups, no key: {json}");
+        // Groups of worktrees only are written as before.
+        let mut view = RepositoryView::default();
+        view.add_group(Some(&worktree("/w/a")));
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains(r#""conversations":["#), "{json}");
     }
 }

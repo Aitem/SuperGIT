@@ -430,7 +430,7 @@ impl SuperGitApp {
                     match result {
                         Ok(outcome)=>{
                             removed.insert(plan.path.clone());
-                            view.worktrees.remove(&plan.path);view.conversations.remove(&plan.path);view.active_conversations.remove(&plan.path);view.move_to_group(&plan.path,None);
+                            view.worktrees.remove(&plan.path);view.conversations.remove(&plan.path);view.active_conversations.remove(&plan.path);view.retain_grouped(|path| path != plan.path.as_path());
                             view.pending_branch_cleanup.retain(|pending| Some(&pending.deletion.branch) != plan.branch.as_ref());
                             let folder=md_code(&plan.path.display().to_string());
                             let branch=plan.branch.as_deref().map(md_code).unwrap_or_default();
