@@ -24,6 +24,11 @@ actions!(settings_window, [CloseSettings]);
 /// The window's key context: ⌘W and Esc close it (main.rs).
 pub(crate) const CONTEXT: &str = "Settings";
 
+/// What vim mode does, under its switch on the Agents page.
+const VIM_MODE_NOTE: &str = "Vim keys in the chat's message box: Escape goes to Normal mode \
+     (motions, operators, text objects, u, Ctrl-R, ., Visual mode), i, a or o back to \
+     typing; Enter still sends. Commands work in any keyboard layout.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Page {
     #[default]

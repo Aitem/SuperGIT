@@ -31,6 +31,7 @@ mod switcher;
 mod syntax;
 mod terminal;
 mod updates;
+mod vim;
 mod workspace;
 mod zoom;
 
