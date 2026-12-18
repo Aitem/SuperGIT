@@ -300,6 +300,15 @@ impl SettingsWindow {
                     Self::with_app(&weak, cx, |app, cx| app.set_agent_view(views[ix], cx));
                 }
             });
+        let vim = crate::chat::vim_enabled(cx);
+        let vim_mode = Switch::new("vim-mode")
+            .checked(vim)
+            .tooltip(if vim {
+                "Type in the message box as in any text field"
+            } else {
+                "Edit messages with vim's keys"
+            })
+            .on_click(|on, _, cx| crate::chat::set_vim_enabled(*on, cx));
         vec![
             group(
                 "Conversations",
@@ -320,6 +329,7 @@ impl SettingsWindow {
                         self.scrollback_picker(cx),
                         &theme,
                     ),
+                    row("Vim mode", Some(VIM_MODE_NOTE.into()), vim_mode, &theme),
                 ],
                 None,
                 &theme,

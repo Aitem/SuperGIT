@@ -113,6 +113,8 @@ pub struct Settings {
     /// The chat's text box height in pixels, dragged by the composer's top
     /// edge; none: it grows with the text.
     pub composer_height: Option<f32>,
+    /// Vim keys in the chat's text box (`chat/vim_keys.rs`).
+    pub vim_mode: bool,
     /// The embedded terminal's font size in points, picked with `cmd-+` /
     /// `cmd--`; none: Ghostty's (`cmd-0`).
     pub terminal_font_size: Option<f32>,
@@ -269,6 +271,9 @@ mod tests {
         assert_eq!(s.agent_view, AgentView::Chat);
         let s: Settings = serde_json::from_str(r#"{"agent_view":"terminal"}"#).unwrap();
         assert_eq!(s.agent_view, AgentView::Terminal);
+        assert!(!s.vim_mode);
+        let s: Settings = serde_json::from_str(r#"{"vim_mode":true}"#).unwrap();
+        assert!(s.vim_mode);
         assert!(s.radio_links.is_empty());
         assert_eq!(s.radio_volume(), crate::radio::DEFAULT_VOLUME);
         let s: Settings =

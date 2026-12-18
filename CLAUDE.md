@@ -791,6 +791,22 @@ never commit, push or create worktrees there without asking.
   = the agent's title again). The name is SuperGIT's
   (`SavedConversation::name`, `ChatSession::set_name`; `title` stays the
   agent's): transcripts are not written.
+- **Vim mode** (Settings ▸ Agents ▸ Vim mode, `settings.json`
+  `vim_mode`): vim keys in the chat's composer. `vim.rs` (+ `vim/text.rs`)
+  knows no GPUI: the text and selection go in with a key, one edit, a
+  selection and the text box's undo/redo come out; its cases
+  (`vim/tests.rs`) were checked against vim 9.1 (`vim -s`, keys as
+  typed). `chat/vim_keys.rs` takes the focused composer's keys with
+  `cx.intercept_keystrokes` (before bindings and the text box), applies
+  the edit with `replace` (one undo step) and sends `u` / Ctrl-R to the
+  text box's Undo / Redo. Insert mode leaves every key but Escape to the
+  text box; Enter sends in Normal mode too. A non-Latin layout's keys run
+  commands as their US-layout keys (`Key::Layout`: `в` is `d`), what `f`
+  `t` `r` take stays as typed. One register for all composers, not the
+  clipboard. Screenshot check: `{"vim_mode":true}` in the profile, then
+  `SUPERGIT_DEBUG_CHAT=new SUPERGIT_DEBUG_KEYS="h i escape b v e"`
+  (`в:d`: `в` on `d`'s key) types them 3 s in and prints the composer
+  (`VISUAL "[hi]"`).
 - **Panel lines**: a resizable split draws the line between its panels
   itself (gpui-component's resize handle, in the first pixel of the panel
   after it). A panel beside a handle draws no border on that side, or the

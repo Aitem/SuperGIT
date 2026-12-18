@@ -1846,6 +1846,50 @@ impl SuperGitApp {
         .detach();
     }
 
+    /// Screenshot builds only: `SUPERGIT_DEBUG_KEYS="h i escape b"` (with
+    /// `SUPERGIT_DEBUG_CHAT=new`) types those keystrokes into the new
+    /// conversation's composer three seconds later, a frame after each
+    /// (`в:d`: `в` typed on `d`'s key, as in another layout), and prints
+    /// the composer then.
+    #[cfg(feature = "screenshot")]
+    fn debug_type_keys(&self, keys: String, cx: &mut Context<Self>) {
+        let (Some(chat), Some(window)) = (self.active_chat_entity(), cx.windows().first().copied())
+        else {
+            return;
+        };
+        // Once per screenshot run; `Keystroke::parse` wants it for good.
+        let keys: &'static str = keys.leak();
+        let keystrokes: Vec<Keystroke> = keys
+            .split_whitespace()
+            .filter_map(|token| match token.split_once(':') {
+                Some((typed, key)) if !typed.is_empty() && !key.is_empty() => Some(Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: key.to_string(),
+                    key_char: Some(typed.to_string()),
+                }),
+                _ => Keystroke::parse(token)
+                    .inspect_err(|error| eprintln!("SUPERGIT_DEBUG_KEYS: {token}: {error}"))
+                    .ok(),
+            })
+            .collect();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = window.update(cx, |_, window, cx| {
+                chat.update(cx, |chat, cx| chat.focus(window, cx));
+                window.draw(cx).clear(cx);
+                for keystroke in keystrokes {
+                    window.dispatch_keystroke(keystroke, cx);
+                    window.draw(cx).clear(cx);
+                }
+                eprintln!(
+                    "SUPERGIT_DEBUG_KEYS composer: {}",
+                    chat.read(cx).debug_composer(cx)
+                );
+            });
+        })
+        .detach();
+    }
+
     /// Screenshot builds only: `SUPERGIT_DEBUG_CHAT=resume` opens the latest
     /// session in the panel, `SUPERGIT_DEBUG_CHAT=prompt:<text>` sends a turn.
     #[cfg(feature = "screenshot")]
@@ -1907,6 +1951,9 @@ impl SuperGitApp {
                         .and_then(|a| Provider::parse(&a));
                     if spec == "new" {
                         app.new_chat_with(agent.unwrap_or_else(default_provider), window, cx);
+                        if let Ok(keys) = std::env::var("SUPERGIT_DEBUG_KEYS") {
+                            app.debug_type_keys(keys, cx);
+                        }
                     } else if spec == "resume" {
                         if let Some(s) = app.selected_info().and_then(|i| {
                             i.sessions
