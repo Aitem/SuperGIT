@@ -15,11 +15,12 @@ pub(crate) use files::{
 };
 mod issue_worktree;
 mod issues;
+mod limits;
 mod pinned_header;
 mod projects;
 mod pulls;
 mod radio;
-pub(crate) use radio::{RadioNextTrack, RadioPlayPause, RadioPreviousTrack, ToggleRadioPlaylist};
+pub(crate) use radio::{RadioNextTrack, RadioPlayPause, RadioPreviousTrack, ToggleRadio};
 pub(crate) mod settings_window;
 mod sidebar;
 mod staged_commit;
@@ -361,6 +362,8 @@ pub struct SuperGitApp {
     terminal_panel: terminal_panel::TerminalPanel,
     /// The radio (one for the app) and its player's state.
     radio: radio::RadioView,
+    /// The agents' usage limits at the sidebar's foot.
+    limits: limits::LimitsView,
     message: Option<(String, bool)>,
 
     persisted: workspace::Store,
@@ -484,6 +487,11 @@ impl SuperGitApp {
         let release_subscription = cx.on_release(|this, cx| this.persist_workspace(cx));
         let focus_handle = cx.focus_handle();
         let (radio, radio_subscriptions) = radio::RadioView::new(&settings, &focus_handle, cx);
+        let (limits, limits_subscription) = limits::LimitsView::new(
+            Provider::parse(&settings.agent).unwrap_or_default(),
+            &focus_handle,
+            cx,
+        );
         let browser = files::Browser::new(window, &focus_handle, cx);
         // A selection in the header focuses the app, so `cmd-c` reaches the
         // window's copy (not, say, the chat's composer).
@@ -600,6 +608,7 @@ impl SuperGitApp {
             chat_open,
             terminal_panel: terminal_panel::TerminalPanel::new(cx),
             radio,
+            limits,
             message: None,
             persisted,
             review_views: HashMap::new(),
@@ -627,12 +636,16 @@ impl SuperGitApp {
                 release_subscription,
                 bounds_subscription,
                 history_search_subscription,
+                limits_subscription,
             ],
         };
         this._subscriptions.extend(filter_subscriptions);
         this._subscriptions.extend(radio_subscriptions);
         #[cfg(feature = "screenshot")]
-        this.debug_radio(cx);
+        {
+            this.debug_radio(cx);
+            this.debug_limits(cx);
+        }
         // A focused element leaving the screen (the chat's text box when its
         // panel closes) sends keys to the window's root, which knows none of
         // the app's actions: the next ⌘L would do nothing. Take focus back.
@@ -2557,6 +2570,7 @@ impl SuperGitApp {
             }
             if revision_changed {
                 this.announce(&repository, &path, &chat, focused, cx);
+                this.limits_turn_ended(chat.read(cx).provider(), cx);
             }
             this.queue_persist(cx);
             cx.notify();
@@ -3289,7 +3303,7 @@ impl SuperGitApp {
         };
 
         let body = self.render_worktree_body(&info, window_buttons, window, cx);
-        let rail = self.render_review_rail(&info, cx);
+        let rail = self.render_review_rail(&info, window, cx);
         // The rail at the right edge from the column's top, as the collapsed
         // sidebar's at the left: the headers end at it. Elastic: wide
         // content (a long commit message, a diff line) must not push the
@@ -5372,8 +5386,14 @@ impl SuperGitApp {
     /// shows that panel right of the conversation, or hides it when it is
     /// the one shown. The shown one sits on a background; hovered, a square
     /// shows its name at once to its left. Every square is as wide as the
-    /// rail, easy to hit.
-    fn render_review_rail(&self, info: &WorktreeInfo, cx: &mut Context<Self>) -> AnyElement {
+    /// rail, easy to hit. The radio's square sits at its foot
+    /// (`app/radio.rs`).
+    fn render_review_rail(
+        &self,
+        info: &WorktreeInfo,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use gpui_kit::component::Size;
         let theme = cx.theme().clone();
         let open = self.review_shown();
@@ -5475,6 +5495,10 @@ impl SuperGitApp {
             .border_l_1()
             .border_color(theme.sidebar_border)
             .children(squares)
+            // Not a view of the worktree: at the foot, as the collapsed
+            // sidebar's limits.
+            .child(div().flex_1())
+            .child(self.render_radio_square(&theme, window, cx))
             .into_any_element()
     }
 
@@ -5759,7 +5783,7 @@ impl Render for SuperGitApp {
             .on_action(cx.listener(Self::toggle_file_versions))
             .on_action(cx.listener(Self::older_file_version))
             .on_action(cx.listener(Self::newer_file_version))
-            .on_action(cx.listener(Self::toggle_radio_playlist))
+            .on_action(cx.listener(Self::toggle_radio))
             .on_action(cx.listener(Self::radio_play_pause))
             .on_action(cx.listener(Self::radio_next))
             .on_action(cx.listener(Self::radio_previous))

@@ -1,7 +1,7 @@
 //! The radio: the links of Settings ▸ Radio (YouTube videos, playlists,
 //! mixes), their tracks listed by yt-dlp and played by mpv (`sg_radio`).
 //! One for the app: it keeps playing whatever project or worktree is on
-//! screen. The sidebar's foot plays it (`app/radio.rs`).
+//! screen. The right rail's square opens its player (`app/radio.rs`).
 //!
 //! The player on screen reads the listings saved before (`radio.json`:
 //! the tracks and the one played last, so it names what Play plays); the

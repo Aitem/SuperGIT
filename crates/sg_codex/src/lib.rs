@@ -11,13 +11,15 @@
 //! This crate is UI-agnostic: [`install`] finds a compatible CLI,
 //! [`process`] owns the app server and the wire protocol, [`conversation`]
 //! folds events into the shared chat model (`sg_agents::chat`), [`tools`]
-//! summarizes Codex items, [`sessions`] discovers existing sessions.
+//! summarizes Codex items, [`sessions`] discovers existing sessions,
+//! [`limits`] reads the signed-in account and its plan's limits.
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
 
 pub mod conversation;
 pub mod install;
+pub mod limits;
 pub mod process;
 mod questions;
 pub mod sessions;

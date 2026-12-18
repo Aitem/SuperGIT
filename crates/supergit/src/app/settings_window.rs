@@ -142,7 +142,7 @@ fn radio_tools_status(app: &SuperGitApp, cx: &App) -> String {
             ),
             _ => format!(
                 "The radio needs {}: install with `{}`, then reopen Settings or click \
-                 Check Again at the foot of the sidebar.",
+                 Check Again in the radio's player (the right rail).",
                 tools.missing().join(" and "),
                 tools.install_hint().unwrap_or_default()
             ),

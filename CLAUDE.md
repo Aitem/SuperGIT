@@ -75,7 +75,8 @@ crates/
                submodules.rs (submodule rows and diff cards), terminal.rs
                (GPUI terminal view; terminal/theme.rs: app colors for it and
                for Claude), chat/terminal_mode.rs (a conversation as a TUI),
-               radio.rs (the radio's state; app/radio.rs draws it)
+               radio.rs (the radio's state; app/radio.rs draws it),
+               limits.rs (agents' plan limits; app/limits.rs draws them)
 docs/ROADMAP.md
 ```
 
@@ -296,22 +297,46 @@ override the lookup); without them the player says what to install.
   them only while the player shows (`Radio::revision` counts the rest).
   macOS media keys reach mpv: play/pause act on it, next/previous come
   back as `client-message` (`keybind NEXT script-message …`).
-- UI (`app/radio.rs`): the player sits at the sidebar's foot, always
-  (folder projects too): the track, a line with its channel and playlist
-  (or what the radio does, an error) and the time, the progress (click
-  seeks), Previous / Play-Pause / Next, volume, and the playlist button:
-  a popover (`Popover`, `RadioView::playlist_open`) with Reload and
-  Settings, then the tracks by link (click plays; it opens scrolled to
-  the track on). No links or no tools: a notice in the player's place
-  (Add Links; the install command with Copy and Check Again). The
-  collapsed sidebar's rail keeps a Play/Pause square at its foot, above
-  "⋯" (spinner / warning badge; hovered, the track). View ▸ Radio: Show
-  or Hide Playlist (expands the sidebar), Play or Pause, Next, Previous.
+- UI (`app/radio.rs`): a square at the foot of the right rail (any
+  worktree, folder projects too) says what the radio does (a note; sound
+  bars while it plays; a spinner; a pause or warning badge; hovered, the
+  track). A click opens the player over the panels, a popover
+  (`Popover`, `RadioView::open`): the track, a line with its channel and
+  playlist (or what the radio does, an error) and the time, the progress
+  (click seeks), Previous / Play-Pause / Next, volume, then the playlist
+  (Reload, Settings, the tracks by link; click plays; it opens scrolled
+  to the track on). No links or no tools: a notice in the player's place
+  (Add Links; the install command with Copy and Check Again). View ▸
+  Radio: Show or Hide Radio, Play or Pause, Next, Previous.
 - Tests: `cargo test -p sg_radio` (fake `mpv` / `yt-dlp` scripts); real
   ones, opt-in: `cargo test -p sg_radio --test live -- --ignored --nocapture`.
   UI checks: `SUPERGIT_DEBUG_RADIO=playing|paused|loading|failed|missing`
   (screenshot builds) fakes a radio in that state,
-  `SUPERGIT_DEBUG_RADIO_PLAYLIST=1` opens its playlist.
+  `SUPERGIT_DEBUG_RADIO_PLAYLIST=1` opens its player.
+
+## Usage limits (supergit/src/limits.rs + app/limits.rs)
+
+The sidebar's foot shows the plan limits of the agent of the conversation
+on screen (else the one shown last): its mark, the account's email, then
+each window (name, share used, a bar colored by the server's severity,
+when it resets). The collapsed sidebar's rail keeps the fullest window's
+share at its foot. Read through each CLI, no model call, nothing spent:
+- Claude: `sg_claude::limits`, a `claude -p` stream-json process (no
+  session, tools, MCP or user settings, temp dir) asked `initialize`
+  (`account.email`) and `get_usage` (`rate_limits.limits`: rows of
+  `kind` `session` / `weekly_all` / `weekly_scoped`), then killed (~0.5 s).
+  Scoped rows (one model's week, e.g. Fable) are left out.
+- Codex: `sg_codex::limits`, a short-lived app server asked
+  `account/read` and `account/rateLimits/read` (primary 5 h and secondary
+  weekly windows of `rateLimitsByLimitId.codex`; ~2 s).
+- `AgentLimits` (one for the app) reads on the background executor: when
+  shown and older than 5 min or past a window's reset, 30 s after a turn of
+  that agent ends (`watch_chat`), on Reload; a tick a minute redraws.
+- Tests: `cargo test -p sg_claude -p sg_codex limits`; real CLIs, opt-in:
+  `cargo test -p sg_claude --test live reads_the_limits -- --ignored`,
+  `cargo test -p sg_codex --test live reads_the_limits -- --ignored`.
+  UI checks: `SUPERGIT_DEBUG_LIMITS=normal|warning|reading|failed|none`
+  (screenshot builds) fakes both agents' readings.
 
 Core crates are UI-agnostic and synchronous; the app runs them on GPUI's
 background executor and applies results on the main thread. Keep it that way:
@@ -587,7 +612,8 @@ never commit, push or create worktrees there without asking.
 - **Right rail and plugin panels**: the rail (`render_review_rail`)
   holds a square per plugin, a line under each as in the sidebar's; a
   click shows that plugin's panel right of the conversation, a click on
-  the shown one hides it. `RepositoryView::review_open` / `review_tab` / `review_width`
+  the shown one hides it; the radio's square sits at its foot (not a
+  plugin: its player is a popover). `RepositoryView::review_open` / `review_tab` / `review_width`
   (the panel keeps its width when the window resizes; the conversation
   takes the rest). `cmd-shift-h` toggles History; `cmd-l` hides the
   conversation so the panel fills the room (opening it if hidden), and

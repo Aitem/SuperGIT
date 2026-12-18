@@ -14,6 +14,7 @@ mod icons;
 mod initial_prompt;
 mod launch;
 mod lifecycle;
+mod limits;
 mod model;
 mod notifications;
 mod radio;
@@ -490,7 +491,7 @@ pub(crate) fn set_app_menus(cx: &mut App) {
                 MenuItem::action("New Agent Conversation", app::NewClaudeChat),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Radio").items([
-                    MenuItem::action("Show or Hide Playlist", app::ToggleRadioPlaylist),
+                    MenuItem::action("Show or Hide Radio", app::ToggleRadio),
                     MenuItem::action("Play or Pause", app::RadioPlayPause),
                     MenuItem::action("Next Track", app::RadioNextTrack),
                     MenuItem::action("Previous Track", app::RadioPreviousTrack),

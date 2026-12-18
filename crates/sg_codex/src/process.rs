@@ -713,7 +713,7 @@ impl Driver {
     }
 }
 
-fn initialize_params(experimental_api: bool) -> Value {
+pub(crate) fn initialize_params(experimental_api: bool) -> Value {
     json!({
         "clientInfo": {
             "name": "supergit",
@@ -878,7 +878,7 @@ pub fn read_history(program: Option<&Path>, cwd: &Path, thread_id: &str) -> Resu
 }
 
 /// A blocking JSON-RPC client for one-off reads.
-struct Client {
+pub(crate) struct Client {
     child: Child,
     stdin: ChildStdin,
     lines: Receiver<Value>,
@@ -886,7 +886,7 @@ struct Client {
 }
 
 impl Client {
-    fn start(program: &Path, cwd: &Path) -> Result<Self> {
+    pub(crate) fn start(program: &Path, cwd: &Path) -> Result<Self> {
         let mut child = app_server(program, cwd)?;
         let stdout = child.stdout.take().context("no stdout")?;
         let stdin = child.stdin.take().context("no stdin")?;
@@ -911,7 +911,7 @@ impl Client {
         })
     }
 
-    fn notify(&mut self, v: &Value) -> Result<()> {
+    pub(crate) fn notify(&mut self, v: &Value) -> Result<()> {
         let mut line = v.to_string();
         line.push('\n');
         self.stdin.write_all(line.as_bytes())?;
@@ -919,7 +919,7 @@ impl Client {
         Ok(())
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(crate) fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         self.notify(&json!({ "id": id, "method": method, "params": params }))?;
