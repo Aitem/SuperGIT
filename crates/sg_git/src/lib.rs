@@ -16,6 +16,7 @@ mod comparison;
 mod diff_hunk;
 pub mod difftastic;
 mod edit;
+mod file_history;
 mod files;
 mod log;
 #[cfg(feature = "git2-probe")]
@@ -50,6 +51,9 @@ pub use comparison::{
 pub use diff_hunk::hunk_patch;
 pub use edit::{
     IndexEdit, IndexHunk, commit, edit_file, edit_hunk, fetch, index_hunks, pull, squash,
+};
+pub use file_history::{
+    Blame, BlameCommit, BlameRun, BlameTarget, Blob, FileRevision, blame, file_at, file_history,
 };
 pub use files::{FileKind, FileListing, MAX_FILES, WorktreeFile, list_files, list_folder_files};
 pub use log::{

@@ -47,6 +47,10 @@ const PADDING: f32 = 6.;
 const AUTOSCROLL_EVERY: Duration = Duration::from_millis(60);
 /// The longest a program may hold a synchronized frame back.
 const HOLD_TIMEOUT: Duration = Duration::from_secs(1);
+/// History compresses once the scrollback has kept its shape this long,
+/// a short step at a time (Ghostty's intervals).
+const COMPRESS_AFTER: Duration = Duration::from_millis(250);
+const COMPRESS_STEP_EVERY: Duration = Duration::from_millis(1);
 
 /// Variables that describe *our* surroundings, not the program's: a
 /// terminal SuperGIT was started from, or a Claude Code session it runs
@@ -163,10 +167,38 @@ struct FontZoom {
 
 impl Global for FontZoom {}
 
-/// The terminal font (Ghostty's, looked up in the background) and its
-/// zoom actions; call once at startup.
+/// Lines every embedded terminal keeps above its screen (Settings ▸
+/// Agents, `settings.json`: `terminal_scrollback`). Open terminals follow
+/// a change at once.
+#[derive(Clone, Copy)]
+struct Scrollback(usize);
+
+impl Global for Scrollback {}
+
+/// The terminals' scrollback in effect, in lines.
+pub fn scrollback(cx: &App) -> usize {
+    cx.try_global::<Scrollback>()
+        .map_or(sg_terminal::DEFAULT_SCROLLBACK, |scrollback| scrollback.0)
+}
+
+/// Keep `lines` of history in every terminal, open ones included, and
+/// save it.
+pub fn set_scrollback(lines: usize, cx: &mut App) {
+    if scrollback(cx) == lines {
+        return;
+    }
+    cx.set_global(Scrollback(lines));
+    let mut settings = crate::settings::load();
+    settings.set_terminal_scrollback(lines);
+    crate::settings::save(&settings);
+}
+
+/// The terminal font (Ghostty's, looked up in the background), its zoom
+/// actions and the scrollback; call once at startup.
 pub fn init(cx: &mut App) {
-    let size = crate::settings::load()
+    let settings = crate::settings::load();
+    cx.set_global(Scrollback(settings.terminal_scrollback()));
+    let size = settings
         .terminal_font_size
         .filter(|size| FONT_SIZES.contains(size));
     cx.set_global(FontZoom { size, _save: None });
@@ -297,6 +329,10 @@ pub struct TerminalView {
     /// A button pressed while the program tracks the mouse: its motion and
     /// release go to the program too.
     reporting: Option<sg_terminal::MouseButton>,
+    /// The scrollback's shape when compression was last scheduled, and the
+    /// task that compresses it once that shape holds (`compress_when_idle`).
+    compress_seen: Option<sg_terminal::Activity>,
+    compressing: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -318,7 +354,7 @@ impl TerminalView {
         };
         let colors = theme::terminal_colors(palette, cx);
         let error;
-        let terminal = match Terminal::new(size, &colors) {
+        let mut terminal = match Terminal::new(size, &colors) {
             Ok(terminal) => {
                 error = None;
                 terminal
@@ -331,6 +367,7 @@ impl TerminalView {
                     .expect("a default terminal always initializes")
             }
         };
+        let _ = terminal.set_scrollback(scrollback(cx));
         let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.on_focus(&focus, window, |this, _, cx| this.focus_changed(true, cx)),
@@ -338,6 +375,11 @@ impl TerminalView {
             cx.observe_global::<gpui_kit::component::Theme>(|this, cx| this.theme_changed(cx)),
             cx.observe_global::<TerminalFont>(|_, cx| cx.notify()),
             cx.observe_global::<FontZoom>(|_, cx| cx.notify()),
+            cx.observe_global::<Scrollback>(|this, cx| {
+                let _ = this.terminal.set_scrollback(scrollback(cx));
+                this.compress_when_idle(cx);
+                cx.notify();
+            }),
         ];
         Self {
             terminal,
@@ -362,6 +404,8 @@ impl TerminalView {
             drag_at: (0., 0.),
             autoscroll: None,
             reporting: None,
+            compress_seen: None,
+            compressing: None,
             _subscriptions: subscriptions,
         }
     }
@@ -471,9 +515,39 @@ impl TerminalView {
         if wrote {
             self.last_output = Some(Instant::now());
             cx.emit(TerminalEvent::Output);
+            self.compress_when_idle(cx);
         }
         self.schedule_hold_timeout(cx);
         cx.notify();
+    }
+
+    /// Compress the history once the scrollback has kept its shape for
+    /// `COMPRESS_AFTER`, as Ghostty does: idle history takes about a tenth
+    /// of the memory, so a long scrollback stays cheap. Called after output
+    /// and each frame (scrolls, resizes); new activity starts the wait
+    /// again. The steps are short (well under a millisecond) and run here,
+    /// where the terminal lives.
+    fn compress_when_idle(&mut self, cx: &mut Context<Self>) {
+        let Some(activity) = self.terminal.activity() else {
+            return;
+        };
+        if self.compress_seen == Some(activity) {
+            return;
+        }
+        self.compress_seen = Some(activity);
+        self.compressing = Some(cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            executor.timer(COMPRESS_AFTER).await;
+            loop {
+                let more = this.update(cx, |this, _| {
+                    this.terminal.activity() == this.compress_seen && this.terminal.compress_step()
+                });
+                if !matches!(more, Ok(true)) {
+                    break;
+                }
+                executor.timer(COMPRESS_STEP_EVERY).await;
+            }
+        }));
     }
 
     /// A program that never ends its synchronized frame must not freeze the
@@ -929,7 +1003,9 @@ impl Render for TerminalView {
                     let screen = view.update(cx, |view, cx| {
                         view.layout = Some((bounds.origin, surface));
                         view.set_size(size, cx);
-                        view.frame()
+                        let screen = view.frame();
+                        view.compress_when_idle(cx);
+                        screen
                     });
                     (metrics, screen)
                 }

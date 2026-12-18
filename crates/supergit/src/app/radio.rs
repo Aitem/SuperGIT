@@ -930,7 +930,7 @@ fn radio_playlist(
         scroll.scroll_to_item(row);
     }
     // The player sits above it.
-    let height = (window.viewport_size().height.as_f32() - 380.).clamp(120., 420.);
+    let height = (zoom::units(window.viewport_size().height) - 380.).clamp(120., 420.);
     v_flex()
         .w_full()
         .child(bar.border_t_1())

@@ -5,11 +5,11 @@
 
 mod groups;
 
-use super::projects::{ATTENTION_ORDER, Activity, project_name};
+use super::projects::{ATTENTION_ORDER, Activity, AttentionTarget, project_name};
 use super::tree_menus::{ConversationTarget, GroupChoice, WorktreeTarget};
 use super::*;
 use gpui_kit::component::menu::DropdownMenu as _;
-use groups::{DraggedWorktree, GroupHeader};
+use groups::{DraggedMember, GroupHeader};
 
 /// A project's row: its padding, Git's mark (`small`) and the gap, then its
 /// name. The tree under it starts where the name does.
@@ -30,6 +30,9 @@ const PROJECT_ROW: f32 = 40.;
 const WORKTREE_ROW: f32 = 32.;
 /// A conversation's row under its worktree: lower than the worktree's.
 const AGENT_ROW: f32 = 24.;
+/// The most a conversation in a group gives its worktree's name, after its
+/// title.
+const WORKTREE_LABEL: f32 = 96.;
 /// A worktree's type icon (branch, house) before its name, and an agent's
 /// mark before a conversation's title (both `xsmall`).
 const TYPE_ICON: f32 = 12.;
@@ -62,6 +65,13 @@ impl Place {
     fn agent_indent(self) -> f32 {
         self.row_indent() + SIGNAL_CELL + 4. + (TYPE_ICON - AGENT_MARK) / 2.
     }
+
+    /// Where a conversation of a group itself starts (not one under a
+    /// worktree of the group): its mark where the group's worktrees have
+    /// their dots, a row of the group as they are.
+    fn conversation_indent(self) -> f32 {
+        self.row_indent() + (SIGNAL_CELL - AGENT_MARK) / 2.
+    }
 }
 
 /// The main checkout's changed files and commits ahead and behind, on its
@@ -93,6 +103,24 @@ fn main_counts(main: &WorktreeInfo, theme: &gpui_kit::component::Theme) -> AnyEl
 /// Where rows end, from the sidebar's right edge: a project's "+" icon, and
 /// under it the marks of its worktrees.
 const ROW_END: f32 = 16.;
+
+/// How long a spinner of the tree stays at one angle, and how many angles
+/// make a turn.
+const SPIN_STEP: std::time::Duration = std::time::Duration::from_millis(125);
+const SPIN_STEPS: u128 = 8;
+
+/// The tree's spinners (a conversation at work) turn a step at a time, by
+/// the clock: an animation would redraw the whole window every frame for
+/// as long as any agent works, which with many agents is always. Drawing
+/// one asks for the next step; a tick redraws only if one was drawn since
+/// the last, so the ticks stop once none shows.
+#[derive(Default)]
+pub(super) struct SpinnerClock {
+    /// A spinner was drawn since the last tick.
+    drawn: std::cell::Cell<bool>,
+    /// The ticks run.
+    ticking: std::cell::Cell<bool>,
+}
 
 /// The most urgent agent signal of a worktree or a project (needs approval,
 /// needs an answer, failed, unread, running), shown before the name: a blue
@@ -127,6 +155,20 @@ impl Signal {
             kind,
             label,
             open: None,
+        })
+    }
+
+    /// A conversation's, as its row in the tree shows it.
+    fn of_agent(agent: &AgentEntry, worktree: &Path) -> Option<Self> {
+        let kind = agent.state()?;
+        Some(Self {
+            kind,
+            label: format!("{} {}", agent.provider.label(), kind.label()),
+            open: Some((
+                worktree.to_path_buf(),
+                agent.local_id.clone(),
+                agent.provider,
+            )),
         })
     }
 
@@ -174,7 +216,7 @@ impl SuperGitApp {
                 .read(cx)
                 .sizes()
                 .first()
-                .map(|width| width.as_f32())
+                .map(|width| zoom::units(*width))
                 .unwrap_or(self.persisted.projects.sidebar_width)
                 .clamp(SIDEBAR_MIN, SIDEBAR_MAX)
         }
@@ -185,7 +227,12 @@ impl SuperGitApp {
         state: &Entity<ResizableState>,
         cx: &mut Context<Self>,
     ) {
-        let Some(width) = state.read(cx).sizes().first().map(|width| width.as_f32()) else {
+        let Some(width) = state
+            .read(cx)
+            .sizes()
+            .first()
+            .map(|width| zoom::units(*width))
+        else {
             return;
         };
         self.persisted.projects.sidebar_width = width;
@@ -271,6 +318,28 @@ impl SuperGitApp {
             .enumerate()
             .map(|(ix, root)| self.render_project_node(ix, root, &theme, cx))
             .collect();
+        // A long project scrolled past its row keeps the row at the tree's
+        // top, until the next project's row pushes it away. Its line under
+        // it lies on the next project's line above.
+        let pinned = crate::sticky::pinned_child(&self.sidebar_scroll, px(PROJECT_ROW));
+        let pinned_row = pinned.and_then(|(ix, shift)| {
+            let root = roots.get(ix)?;
+            Some(
+                div()
+                    .id("project-pinned")
+                    // Clicks are its own, not the rows' under it; the
+                    // wheel still scrolls the tree.
+                    .block_mouse_except_scroll()
+                    .absolute()
+                    .top(shift)
+                    .left_0()
+                    .right_0()
+                    .bg(theme.sidebar)
+                    .border_b_1()
+                    .border_color(theme.sidebar_border)
+                    .child(self.render_project_row(root, &theme, cx)),
+            )
+        });
         // Its buttons are squares as in the right rail, a line between them.
         let square = |id, icon| {
             square_button(id, icon)
@@ -278,9 +347,10 @@ impl SuperGitApp {
                 .border_color(theme.sidebar_border)
         };
         // The app's name, only where all of it fits: in less room it wraps
-        // onto a second line, out of sight, rather than being cut short.
+        // onto a second line, out of sight, rather than being cut short. It
+        // takes its room before the counts beside it, so that they never
+        // make it come and go.
         let name = div()
-            .flex_1()
             .min_w_0()
             .h_full()
             .overflow_hidden()
@@ -297,6 +367,10 @@ impl SuperGitApp {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("SuperGIT"),
             );
+        // Right of the name, by the buttons: how many conversations wait,
+        // have a result to read and work, the overview a long tree scrolls
+        // away. Empty while none does.
+        let counts = self.render_attention_counts(self.window_attention(cx), &theme, cx);
         // As tall as the rails are wide, like the worktree's header: their
         // lines meet. On macOS the sidebar reaches the window's top edge: the
         // window buttons sit at the row's left, and the row moves the window
@@ -306,14 +380,15 @@ impl SuperGitApp {
         let header = h_flex()
             .h(px(RAIL_WIDTH))
             .flex_none()
-            .pl(px(if window_buttons_shown(window) {
-                WINDOW_BUTTONS_INSET
+            .pl(if window_buttons_shown(window) {
+                gpui_kit::px(WINDOW_BUTTONS_INSET)
             } else {
-                12.
-            }))
+                px(12.)
+            })
             .border_b_1()
             .border_color(theme.sidebar_border)
             .child(name)
+            .child(counts)
             .child(self.add_project_button(
                 square("add-project", IconName::Plus).tooltip(format!("Add a project ({MOD}-o)")),
                 cx,
@@ -340,43 +415,212 @@ impl SuperGitApp {
             .child(header)
             .child(
                 v_flex()
-                    .id("sidebar-tree")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .pb_2()
-                    .overflow_y_scroll()
-                    .children(tree),
+                    .overflow_hidden()
+                    .child(
+                        v_flex()
+                            .id("sidebar-tree")
+                            .flex_1()
+                            .min_h_0()
+                            .pb_2()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.sidebar_scroll)
+                            .children(tree),
+                    )
+                    .children(pinned_row)
+                    .child(crate::sticky::keep_up(
+                        &self.sidebar_scroll,
+                        px(PROJECT_ROW),
+                        pinned,
+                    )),
             )
             // The agent's limits at its foot, whatever project is open.
             .child(self.render_limits(cx))
             .into_any_element()
     }
 
-    /// A project's row and, unfolded, its worktrees.
-    fn render_project_node(
+    /// The header's counts of the window's conversations in the three
+    /// states a long tree hides (`COUNT_GROUPS`): waiting for the user
+    /// (an approval, an answer), results not read yet (failed, finished),
+    /// working. Each is the mark of its most urgent state and a number;
+    /// a click opens the next conversation counted. They take the room
+    /// the name leaves, against its right end; those that do not fit wrap
+    /// onto a line out of sight, from the least urgent.
+    fn render_attention_counts(
         &self,
-        ix: usize,
+        attention: Vec<(Kind, Vec<AttentionTarget>)>,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chips = COUNT_GROUPS.into_iter().filter_map(|group| {
+            // `attention` is in ATTENTION_ORDER: the most urgent leads.
+            let counts: Vec<(Kind, usize)> = attention
+                .iter()
+                .filter(|(kind, _)| group.contains(kind))
+                .map(|(kind, targets)| (*kind, targets.len()))
+                .collect();
+            let &(lead, _) = counts.first()?;
+            let count: usize = counts.iter().map(|(_, count)| count).sum();
+            let color = attention_color(lead, theme);
+            let tooltip = attention_count_tooltip(&counts);
+            // Narrow: on macOS a 340px header keeps 116px for the name and
+            // them.
+            let chip = h_flex()
+                .id(SharedString::from(format!("attention-count-{lead:?}")))
+                .h(px(24.))
+                .px_1()
+                .gap(px(3.))
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|el| el.bg(theme.list_hover))
+                .child(match signal_icon(lead) {
+                    Some(icon) => Icon::new(icon).small().text_color(color).into_any_element(),
+                    // Working: the worktrees' dot, as wide as an icon.
+                    None => div()
+                        .size(px(8.))
+                        .mx(px(3.))
+                        .rounded_full()
+                        .bg(color)
+                        .into_any_element(),
+                })
+                // The color is the mark's; the number reads as text.
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.sidebar_foreground)
+                        .child(count.to_string()),
+                )
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .tooltip_show_delay(crate::TOOLTIP_DELAY)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_next_attention(group, window, cx);
+                }));
+            Some(h_flex().flex_none().h_full().pr_0p5().child(chip))
+        });
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .flex()
+            .flex_wrap()
+            .justify_end()
+            // Only an item after a line's first one can wrap.
+            .child(div().flex_none().h_full())
+            .children(chips)
+            .pr_1()
+            .into_any_element()
+    }
+
+    /// Open the next conversation in one of the states `kinds` after the
+    /// one on screen (the first when it is in none of them): the most
+    /// urgent state first, then the tree's order across the window's
+    /// projects. The header's counts and the "⋯" menu step through them.
+    pub(super) fn open_next_attention(
+        &mut self,
+        kinds: &[Kind],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<AttentionTarget> = self
+            .window_attention(cx)
+            .into_iter()
+            .filter(|(kind, _)| kinds.contains(kind))
+            .flat_map(|(_, targets)| targets)
+            .collect();
+        let shown = self.conversation_on_screen(cx);
+        let next = shown
+            .and_then(|(worktree, id)| {
+                targets
+                    .iter()
+                    .position(|target| target.worktree == worktree && target.conversation == id)
+            })
+            .map_or(0, |ix| (ix + 1) % targets.len());
+        let Some(target) = targets.into_iter().nth(next) else {
+            return;
+        };
+        // Selected in the tree, as after a click on its row.
+        self.tree_agent = Some(target.conversation.clone());
+        self.open_project_attention(
+            target.root,
+            target.worktree,
+            target.conversation,
+            target.provider,
+            window,
+            cx,
+        );
+    }
+
+    /// The angle a spinner of the tree is drawn at now, and the next step
+    /// asked for; `None` (still) when the system asks for less motion.
+    fn spinner_turn(&self, cx: &mut Context<Self>) -> Option<Radians> {
+        if cx.reduce_motion() {
+            return None;
+        }
+        let clock = &self.spinner;
+        clock.drawn.set(true);
+        if !clock.ticking.replace(true) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(SPIN_STEP).await;
+                    let more = this
+                        .update(cx, |this, cx| {
+                            let more = this.spinner.drawn.take();
+                            this.spinner.ticking.set(more);
+                            if more {
+                                cx.notify();
+                            }
+                            more
+                        })
+                        .unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let step = spin_epoch().elapsed().as_millis() / SPIN_STEP.as_millis() % SPIN_STEPS;
+        Some(radians(
+            step as f32 * std::f32::consts::TAU / SPIN_STEPS as f32,
+        ))
+    }
+
+    /// The worktree and id of the conversation on screen, if one is.
+    fn conversation_on_screen(&self, cx: &App) -> Option<(PathBuf, String)> {
+        if !self.chat_shown() {
+            return None;
+        }
+        let path = self.selected.as_deref()?;
+        let ix = self.active_chat.get(path).copied().unwrap_or(0);
+        let chat = self.chats.get(path)?.get(ix)?;
+        Some((path.to_path_buf(), chat.read(cx).local_id().to_string()))
+    }
+
+    /// A project's row, which is also its main checkout's: its mark, name,
+    /// counts and signal, "+" (a new worktree) and the fold chevron. The
+    /// tree draws it at the top of the project's node and, while the tree
+    /// has scrolled past it, pinned at the tree's top edge.
+    fn render_project_row(
+        &self,
         root: &Path,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = self.active_root() == Some(root);
         let folded = self.persisted.projects.is_folded(root);
-        let snapshot = if active {
-            None
+        let worktrees = if active {
+            &self.worktrees[..]
         } else {
             self.snapshot_scope(root)
-        };
-        let signal = Signal::of_project(self.project_activity(root, cx));
-        // The project's row is its main checkout: no row of its own below.
-        let (scope, worktrees) = if active {
-            (Some(self.active_scope()), &self.worktrees[..])
-        } else {
-            snapshot.map_or((None, &[][..]), |(scope, worktrees)| {
-                (Some(scope), worktrees)
-            })
+                .map_or(&[][..], |(_, worktrees)| worktrees)
         };
         let main = worktrees.iter().find(|info| info.wt.is_main);
+        let signal = Signal::of_project(self.project_activity(root, cx));
         let selected = main.is_some_and(|main| {
             active
                 && self.selected.as_deref() == Some(main.path())
@@ -513,7 +757,34 @@ impl SuperGitApp {
                         .text_color(theme.muted_foreground),
                     ),
             );
-        let row = self.repository_menu(row, root, main.map(WorktreeInfo::path), active, folder, cx);
+        self.repository_menu(row, root, main.map(WorktreeInfo::path), active, folder, cx)
+    }
+
+    /// A project's row and, unfolded, its worktrees.
+    fn render_project_node(
+        &self,
+        ix: usize,
+        root: &Path,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.active_root() == Some(root);
+        let folded = self.persisted.projects.is_folded(root);
+        let snapshot = if active {
+            None
+        } else {
+            self.snapshot_scope(root)
+        };
+        // The project's row is its main checkout: no row of its own below.
+        let (scope, worktrees) = if active {
+            (Some(self.active_scope()), &self.worktrees[..])
+        } else {
+            snapshot.map_or((None, &[][..]), |(scope, worktrees)| {
+                (Some(scope), worktrees)
+            })
+        };
+        let main = worktrees.iter().find(|info| info.wt.is_main);
+        let row = self.render_project_row(root, theme, cx);
 
         // The main checkout's conversations, under its row.
         let main_agents = match (folded, scope, main) {
@@ -577,9 +848,10 @@ impl SuperGitApp {
         self.render_worktree_group(root, self.active_scope(), &self.worktrees, theme, cx)
     }
 
-    /// A project's worktrees: those in no group, then each group (folded
-    /// ones show only their header), then the completed ones in a foldable
-    /// group last, whatever group they are in.
+    /// A project's worktrees: those in no group, then each group (its
+    /// conversations, then its worktrees; folded ones show only their
+    /// header), then the completed ones in a foldable group last, whatever
+    /// group they are in.
     fn render_worktree_group(
         &self,
         root: &Path,
@@ -591,9 +863,43 @@ impl SuperGitApp {
         let collapsed = scope.view.completed_collapsed;
         let groups = &scope.view.groups;
         let mut open = Vec::new();
-        // Per group: its rows, how many worktrees, their signals.
+        // Per group: its rows, how many it holds, their signals.
         let mut grouped: Vec<(Vec<AnyElement>, usize, Vec<Signal>)> =
             groups.iter().map(|_| Default::default()).collect();
+        // A group's conversations first, in the order they were put there,
+        // wherever their worktrees are (the main checkout's too).
+        let mut listed: HashMap<&Path, Vec<AgentEntry>> = HashMap::new();
+        for (group, (rows, count, signals)) in groups.iter().zip(&mut grouped) {
+            for member in &group.conversations {
+                let Some(info) = worktrees.iter().find(|info| info.path() == member.worktree)
+                else {
+                    continue;
+                };
+                let agents = listed
+                    .entry(info.path())
+                    .or_insert_with(|| self.agents_in(scope, info, cx));
+                let Some(at) = agents.iter().position(|agent| agent.local_id == member.id) else {
+                    continue;
+                };
+                let agent = agents.swap_remove(at);
+                *count += 1;
+                if group.folded {
+                    signals.extend(Signal::of_agent(&agent, info.path()));
+                    continue;
+                }
+                let indent = Place::Grouped(group.id).conversation_indent();
+                rows.push(self.render_agent_row(
+                    agent,
+                    info,
+                    indent,
+                    Some(group.id),
+                    scope,
+                    root,
+                    theme,
+                    cx,
+                ));
+            }
+        }
         let mut completed = Vec::new();
         let mut completed_paths = Vec::new();
         for (ix, info) in worktrees.iter().enumerate() {
@@ -623,8 +929,31 @@ impl SuperGitApp {
             } else {
                 (Place::Loose, &mut open)
             };
-            rows.push(self.render_worktree_row(ix, info, place, scope, root, theme, cx));
-            rows.extend(self.render_agent_rows(info, place.agent_indent(), scope, root, theme, cx));
+            // Its conversations in no group, unless folded under it.
+            let agents = self.agents_under(scope, info, cx);
+            let fold = Fold {
+                count: agents.len(),
+                folded: scope
+                    .view
+                    .worktrees
+                    .get(info.path())
+                    .is_some_and(|view| view.conversations_folded),
+            };
+            rows.push(self.render_worktree_row(ix, info, place, fold, scope, root, theme, cx));
+            if !fold.folded {
+                rows.extend(agents.into_iter().map(|agent| {
+                    self.render_agent_row(
+                        agent,
+                        info,
+                        place.agent_indent(),
+                        None,
+                        scope,
+                        root,
+                        theme,
+                        cx,
+                    )
+                }));
+            }
         }
         let last = groups.len().saturating_sub(1);
         let mut sections: Vec<AnyElement> = groups
@@ -715,7 +1044,8 @@ impl SuperGitApp {
     /// only for a running operation or an error. In a group or under
     /// Completed it sits a step deeper than their headers; a completed one's
     /// name is muted (the selected one keeps its color). Rows not completed
-    /// can be dragged into a group or out of one.
+    /// can be dragged into a group or out of one. At the right edge, as on
+    /// a project's row, a chevron folds its conversations.
     #[expect(
         clippy::too_many_arguments,
         reason = "a row of the tree: its place, its worktree and the project around it"
@@ -725,16 +1055,21 @@ impl SuperGitApp {
         ix: usize,
         info: &WorktreeInfo,
         place: Place,
+        fold: Fold,
         scope: Scope<'_>,
         root: &Path,
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // One selection in the tree: the worktree, unless its conversation
-        // picked last is on screen (that row shows selected instead).
+        // picked last is on screen and has a row (that row shows selected
+        // instead): one in a group has, one folded under it has not.
+        let picked = self.tree_agent_in(info.path(), cx);
         let selected = scope.active
             && self.selected.as_deref() == Some(info.path())
-            && self.tree_agent_in(info.path(), cx).is_none();
+            && picked.is_none_or(|id| {
+                fold.folded && scope.view.conversation_group(info.path(), id).is_none()
+            });
         let path = info.wt.path.clone();
         let pr = scope.pr_for_branch(info.wt.branch.as_deref());
         let signal = self.worktree_signal(scope, info, cx);
@@ -824,7 +1159,8 @@ impl SuperGitApp {
                         el.child(count(IconName::ArrowDown, behind.to_string()))
                     })
                     .when_some(pr, |el, pr| el.child(pr_badge(pr, theme))),
-            );
+            )
+            .child(self.render_conversations_fold(ix, info.path(), fold, root, theme, cx));
 
         let mut notes: Vec<AnyElement> = Vec::new();
         if info.status.is_err() {
@@ -840,14 +1176,15 @@ impl SuperGitApp {
         }
 
         let open_root = root.to_path_buf();
-        let drag = (place != Place::Completed).then(|| DraggedWorktree {
+        let drag = (place != Place::Completed).then(|| DraggedMember {
             root: root.to_path_buf(),
-            path: info.wt.path.clone(),
+            member: Member::Worktree(info.wt.path.clone()),
             group: match place {
                 Place::Grouped(id) => Some(id),
                 Place::Loose | Place::Completed => None,
             },
             name: info.wt.display_name().into(),
+            provider: None,
         });
         let row = v_flex()
             .id(("worktree", ix))
@@ -898,9 +1235,61 @@ impl SuperGitApp {
                 .then(|| self.rebase_menu_item(info, cx))
                 .flatten(),
             groups: (place != Place::Completed)
-                .then(|| GroupChoice::of(scope.view, root, info.path())),
+                .then(|| GroupChoice::of(scope.view, root, Member::Worktree(info.wt.path.clone()))),
         };
         self.worktree_menu(row, target, cx)
+    }
+
+    /// The chevron at a worktree row's right edge that folds the
+    /// conversations under it (those in no group). Every row keeps its
+    /// place, so the counts before it stand in one column and stay put when
+    /// a first conversation comes.
+    fn render_conversations_fold(
+        &self,
+        ix: usize,
+        worktree: &Path,
+        fold: Fold,
+        root: &Path,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cell = div()
+            .id(("worktree-fold", ix))
+            .flex_none()
+            .size(px(SIGNAL_CELL))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm();
+        if fold.count == 0 {
+            return cell.into_any_element();
+        }
+        let Fold { count, folded } = fold;
+        let tooltip: SharedString = match (folded, count) {
+            (true, 1) => "Show its conversation".into(),
+            (true, n) => format!("Show its {n} conversations").into(),
+            (false, 1) => "Hide its conversation".into(),
+            (false, _) => "Hide its conversations".into(),
+        };
+        let (root, worktree) = (root.to_path_buf(), worktree.to_path_buf());
+        cell.cursor_pointer()
+            .hover(|el| el.bg(theme.sidebar_accent))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .tooltip_show_delay(crate::TOOLTIP_DELAY)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_conversations_fold(&root, &worktree, cx);
+            }))
+            .child(
+                Icon::new(if folded {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .small()
+                .text_color(theme.muted_foreground),
+            )
+            .into_any_element()
     }
 
     /// The conversation picked last in the tree, if it is the one on screen
@@ -990,9 +1379,20 @@ impl SuperGitApp {
             .collect()
     }
 
-    /// One row per conversation under its worktree: the agent's mark (in its
-    /// colors while it works), the title, and the state's icon when it wants
-    /// the user. A click opens the conversation under the worktree's header.
+    /// The worktree's conversations that show under its row: those in no
+    /// group.
+    fn agents_under(&self, scope: Scope<'_>, info: &WorktreeInfo, cx: &App) -> Vec<AgentEntry> {
+        let mut agents = self.agents_in(scope, info, cx);
+        agents.retain(|agent| {
+            scope
+                .view
+                .conversation_group(info.path(), &agent.local_id)
+                .is_none()
+        });
+        agents
+    }
+
+    /// The rows of the worktree's conversations in no group, under its row.
     /// `indent`: where the parent's name starts, so the marks line up under
     /// it.
     fn render_agent_rows(
@@ -1004,127 +1404,194 @@ impl SuperGitApp {
         theme: &gpui_kit::component::Theme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        self.agents_in(scope, info, cx)
+        self.agents_under(scope, info, cx)
             .into_iter()
-            .map(|agent| {
-                let state = if agent.working {
-                    Some(Kind::Running)
-                } else {
-                    Some(agent.kind)
-                        .filter(|kind| *kind != Kind::Idle && (kind.is_live() || agent.unread))
-                };
-                let mark = if agent.working {
-                    crate::icons::agent_icon(agent.provider)
-                } else {
-                    crate::icons::agent_mark(agent.provider).text_color(theme.muted_foreground)
-                };
-                let tooltip = format!(
-                    "{} · {}\n{}",
-                    agent.provider.label(),
-                    agent.title,
-                    state.map_or("idle", Kind::label)
-                );
-                let (root, worktree) = (root.to_path_buf(), info.wt.path.clone());
-                let (conversation, provider) = (agent.local_id.clone(), agent.provider);
-                let target = ConversationTarget {
-                    root: root.clone(),
-                    worktree: worktree.clone(),
-                    local_id: agent.local_id.clone(),
-                    provider,
-                    session_id: agent.session_id.clone(),
-                    cwd: agent.cwd.clone(),
-                    transcript: agent.transcript.clone(),
-                    can_fork: agent.can_fork,
-                    title: agent.title.clone(),
-                    unread: agent.unread,
-                    working: agent.working,
-                    active: scope.active,
-                };
-                // Being renamed: the title is a field, the row neither
-                // opens the conversation nor shows its tooltip meanwhile.
-                let field = self.rename_field(&worktree, &agent.local_id, cx);
-                let renaming = field.is_some();
-                let current = agent.title.clone();
-                let row = h_flex()
-                    .id(SharedString::from(format!("agent-row-{}", agent.local_id)))
-                    .h(px(AGENT_ROW))
-                    .pl(px(indent))
-                    .pr(px(ROW_END))
-                    .gap_1p5()
-                    .text_xs()
-                    .cursor_pointer()
-                    // Picked last and on screen: selected, as a worktree is
-                    // (which then shows unselected), kept under the pointer.
-                    .when(agent.selected, |el| el.bg(theme.sidebar_accent))
-                    .hover(|el| {
-                        el.bg(if agent.selected {
-                            theme.sidebar_accent
-                        } else {
-                            theme.list_hover
-                        })
-                    })
-                    .when(!renaming, |row| {
-                        row.tooltip(move |window, cx| {
-                            Tooltip::new(tooltip.clone()).build(window, cx)
-                        })
-                        .tooltip_show_delay(crate::TOOLTIP_DELAY)
-                        // A click opens it, a double click renames it.
-                        .on_click(cx.listener(
-                            move |this, event: &ClickEvent, window, cx| {
-                                if event.click_count() >= 2 {
-                                    this.start_rename(
-                                        root.clone(),
-                                        worktree.clone(),
-                                        conversation.clone(),
-                                        current.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                    return;
-                                }
-                                this.tree_agent = Some(conversation.clone());
-                                this.open_project_attention(
-                                    root.clone(),
-                                    worktree.clone(),
-                                    conversation.clone(),
-                                    provider,
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ))
-                    })
-                    .child(div().flex_none().child(mark.xsmall()))
-                    .child(field.unwrap_or_else(|| {
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(agent.on_screen, |el| el.font_weight(FontWeight::MEDIUM))
-                            .text_color(if agent.working || agent.unread || agent.on_screen {
-                                theme.sidebar_foreground
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(agent.title)
-                            .into_any_element()
-                    }))
-                    // Shapes, not only colors: a spinner-like ring while it
-                    // works, ! for an approval, ? for a question, ✓ done, ×
-                    // failed.
-                    .when_some(state, |el, kind| {
-                        let icon = signal_icon(kind).unwrap_or(IconName::LoaderCircle);
-                        el.child(
-                            div().flex_none().child(
-                                Icon::new(icon)
-                                    .xsmall()
-                                    .text_color(attention_color(kind, theme)),
-                            ),
-                        )
-                    });
-                self.conversation_menu(row, target, cx)
-            })
+            .map(|agent| self.render_agent_row(agent, info, indent, None, scope, root, theme, cx))
             .collect()
+    }
+
+    /// A conversation's row: the agent's mark (in its colors while it
+    /// works), the title, and the state's mark. Its title takes the state's
+    /// color: waiting for an approval or an answer (warning), failed
+    /// (danger), an unread result (success), working (blue); else it is
+    /// muted. How loud a row is follows what it asks of the user: waiting,
+    /// failed or unread, its title is bold and a bar in the state's color
+    /// stands at the sidebar's edge (a column to scan for in a long tree);
+    /// working, a spinner. Its background stays the sidebar's: names on a
+    /// tint read worse. A click opens the conversation under the worktree's
+    /// header. In a group (`group`) it also names its worktree. It can be
+    /// dragged into a group or out of one. `indent`: where the parent's name
+    /// starts, so the marks line up under it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a row of the tree: its place, its worktree and the project around it"
+    )]
+    fn render_agent_row(
+        &self,
+        agent: AgentEntry,
+        info: &WorktreeInfo,
+        indent: f32,
+        group: Option<u64>,
+        scope: Scope<'_>,
+        root: &Path,
+        theme: &gpui_kit::component::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let state = agent.state();
+        let turn = (state == Some(Kind::Running))
+            .then(|| self.spinner_turn(cx))
+            .flatten();
+        let wants_user = state.is_some_and(wants_user);
+        let color = state.map(|kind| attention_color(kind, theme));
+        let mark = if agent.working {
+            crate::icons::agent_icon(agent.provider)
+        } else {
+            crate::icons::agent_mark(agent.provider).text_color(theme.muted_foreground)
+        };
+        // Away from its worktree's rows: which worktree it works in, its
+        // name after the last slash as the worktree's row stresses it (the
+        // tooltip has all of it). A folder has one place only.
+        let place = (group.is_some() && !info.folder).then(|| info.name());
+        let label = place.as_deref().map(|name| {
+            let short = name.rsplit('/').next().unwrap_or(name);
+            SharedString::from(short.to_string())
+        });
+        let tooltip = format!(
+            "{} · {}\n{}{}",
+            agent.provider.label(),
+            agent.title,
+            place
+                .as_ref()
+                .map_or(String::new(), |name| format!("In {name} · ")),
+            state.map_or("idle", Kind::label)
+        );
+        let (root, worktree) = (root.to_path_buf(), info.wt.path.clone());
+        let (conversation, provider) = (agent.local_id.clone(), agent.provider);
+        let target = ConversationTarget {
+            root: root.clone(),
+            worktree: worktree.clone(),
+            local_id: agent.local_id.clone(),
+            provider,
+            session_id: agent.session_id.clone(),
+            cwd: agent.cwd.clone(),
+            transcript: agent.transcript.clone(),
+            can_fork: agent.can_fork,
+            title: agent.title.clone(),
+            unread: agent.unread,
+            working: agent.working,
+            active: scope.active,
+            groups: GroupChoice::of(
+                scope.view,
+                &root,
+                Member::conversation(&worktree, &agent.local_id),
+            ),
+        };
+        let drag = DraggedMember {
+            root: root.clone(),
+            member: Member::conversation(&worktree, &agent.local_id),
+            group,
+            name: agent.title.clone().into(),
+            provider: Some(provider),
+        };
+        // Being renamed: the title is a field, the row neither opens the
+        // conversation nor shows its tooltip meanwhile.
+        let field = self.rename_field(&worktree, &agent.local_id, cx);
+        let renaming = field.is_some();
+        let current = agent.title.clone();
+        let row = h_flex()
+            .id(SharedString::from(format!("agent-row-{}", agent.local_id)))
+            .relative()
+            .h(px(AGENT_ROW))
+            .pl(px(indent))
+            .pr(px(ROW_END))
+            .gap_1p5()
+            .text_xs()
+            .cursor_pointer()
+            // Picked last and on screen: selected, as a worktree is (which
+            // then shows unselected), kept under the pointer.
+            .when(agent.selected, |el| el.bg(theme.sidebar_accent))
+            .hover(|el| {
+                el.bg(if agent.selected {
+                    theme.sidebar_accent
+                } else {
+                    theme.list_hover
+                })
+            })
+            .when_some(color.filter(|_| wants_user), |el, color| {
+                el.child(attention_bar(color))
+            })
+            .when(!renaming, |row| {
+                row.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .tooltip_show_delay(crate::TOOLTIP_DELAY)
+                    // A click opens it, a double click renames it.
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            this.start_rename(
+                                root.clone(),
+                                worktree.clone(),
+                                conversation.clone(),
+                                current.clone(),
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        this.tree_agent = Some(conversation.clone());
+                        this.open_project_attention(
+                            root.clone(),
+                            worktree.clone(),
+                            conversation.clone(),
+                            provider,
+                            window,
+                            cx,
+                        );
+                    }))
+                    .on_drag(drag, |drag, _, _, cx| groups::drag_chip(drag, cx))
+            })
+            .child(div().flex_none().child(mark.xsmall()))
+            .child(field.unwrap_or_else(|| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .map(|el| {
+                        if wants_user {
+                            el.font_weight(FontWeight::SEMIBOLD)
+                        } else if agent.on_screen {
+                            el.font_weight(FontWeight::MEDIUM)
+                        } else {
+                            el
+                        }
+                    })
+                    // In its state's color; a selected row keeps the
+                    // foreground (status colors on the selection's gray fall
+                    // below AA), its bar and mark still say the state.
+                    .text_color(match color {
+                        Some(color) if !agent.selected => color,
+                        _ if state.is_some() || agent.unread || agent.on_screen => {
+                            theme.sidebar_foreground
+                        }
+                        _ => theme.muted_foreground,
+                    })
+                    .child(agent.title)
+                    .into_any_element()
+            }))
+            .when_some(label.filter(|_| !renaming), |el, name| {
+                el.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(WORKTREE_LABEL))
+                        .truncate()
+                        .text_color(theme.muted_foreground)
+                        .child(name),
+                )
+            })
+            // Shapes, not only colors: a spinner while it works, ! for an
+            // approval, ? for a question, ✓ done, × failed.
+            .when_some(state, |el, kind| {
+                el.child(div().flex_none().child(state_mark(kind, turn, theme)))
+            });
+        self.conversation_menu(row, target, cx)
     }
 
     /// A worktree's most urgent signal: its native conversations (exact),
@@ -1353,10 +1820,11 @@ impl SuperGitApp {
     /// terminal panel, appearance and refresh.
     fn app_menu_button(&self, button: Button, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = cx.entity().downgrade();
-        let attention: Vec<(Kind, usize)> = ATTENTION_ORDER
+        // The header's counts, for the collapsed rail too.
+        let attention: Vec<(Kind, usize)> = self
+            .window_attention(cx)
             .into_iter()
-            .map(|kind| (kind, self.attention_count(kind, cx)))
-            .filter(|(_, count)| *count > 0)
+            .map(|(kind, targets)| (kind, targets.len()))
             .collect();
         let has_repo = self.project_open();
         button.dropdown_menu(move |mut menu, window, cx| {
@@ -1371,7 +1839,8 @@ impl SuperGitApp {
                             .child(label.clone())
                     })
                     .on_click(move |_, window, cx| {
-                        let _ = owner.update(cx, |this, cx| this.open_attention(kind, window, cx));
+                        let _ = owner
+                            .update(cx, |this, cx| this.open_next_attention(&[kind], window, cx));
                     }),
                 );
             }
@@ -1518,6 +1987,75 @@ fn signal_icon(kind: Kind) -> Option<IconName> {
     }
 }
 
+/// The user has something to do there: answer, approve, read a result.
+fn wants_user(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Approval | Kind::Question | Kind::Failed | Kind::Completed
+    )
+}
+
+/// A conversation's state at the end of its row: a spinner while it works
+/// (at `turn`, see `SpinnerClock`), its icon when it wants the user.
+fn state_mark(kind: Kind, turn: Option<Radians>, theme: &gpui_kit::component::Theme) -> AnyElement {
+    let color = attention_color(kind, theme);
+    let icon = Icon::new(signal_icon(kind).unwrap_or(IconName::LoaderCircle))
+        .small()
+        .text_color(color);
+    match turn {
+        Some(turn) => icon.transform(Transformation::rotate(turn)),
+        None => icon,
+    }
+    .into_any_element()
+}
+
+/// The moment the tree's spinners count their steps from.
+fn spin_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+/// The bar at the sidebar's left edge beside a row that wants the user:
+/// those of rows one under another join into one line.
+fn attention_bar(color: Hsla) -> impl IntoElement {
+    div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(px(3.))
+        .bg(color)
+}
+
+/// The header's counts: the states a user managing many agents tells apart
+/// (waiting for them, results to read, at work), each the most urgent first.
+const COUNT_GROUPS: [&[Kind]; 3] = [
+    &[Kind::Approval, Kind::Question],
+    &[Kind::Failed, Kind::Completed],
+    &[Kind::Running],
+];
+
+/// What a count in the sidebar's header does, and what it counts.
+fn attention_count_tooltip(counts: &[(Kind, usize)]) -> String {
+    let action = match counts.first().map(|(kind, _)| *kind) {
+        Some(Kind::Approval | Kind::Question) => "Open the next conversation waiting for you",
+        Some(Kind::Failed | Kind::Completed) => "Open the next result not read yet",
+        _ => "Open the next conversation at work",
+    };
+    let plural = |count: usize| if count == 1 { "" } else { "s" };
+    let details: Vec<String> = counts
+        .iter()
+        .map(|&(kind, count)| match kind {
+            Kind::Approval => format!("{count} approval{}", plural(count)),
+            Kind::Question => format!("{count} question{}", plural(count)),
+            Kind::Failed => format!("{count} failed"),
+            Kind::Completed => format!("{count} finished"),
+            Kind::Running | Kind::Idle => format!("{count} working"),
+        })
+        .collect();
+    format!("{action} ({})", details.join(", "))
+}
+
 /// An item of the "⋯" menu: runs on the app and shows the action's shortcut.
 fn app_item(
     owner: &WeakEntity<SuperGitApp>,
@@ -1551,7 +2089,6 @@ fn note(text: String, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// A conversation as the tree lists it (see `agents_in`).
 /// A project's worktree rows for the tree: those in no group (they join
 /// the project's row in its drop target), then the groups' sections and
 /// Completed.
@@ -1561,6 +2098,15 @@ struct Branches {
     sections: Vec<AnyElement>,
 }
 
+/// The conversations under a worktree's row: how many, and whether its
+/// chevron hides them.
+#[derive(Clone, Copy)]
+struct Fold {
+    count: usize,
+    folded: bool,
+}
+
+/// A conversation as the tree lists it (see `agents_in`).
 struct AgentEntry {
     provider: Provider,
     title: String,
@@ -1577,4 +2123,84 @@ struct AgentEntry {
     cwd: PathBuf,
     transcript: Option<PathBuf>,
     can_fork: bool,
+}
+
+impl AgentEntry {
+    /// What its row shows: an approval or a question it waits for (a live
+    /// chat stopped on one is still busy with its turn, `working`), then
+    /// the turn it works on, then a result not read yet.
+    fn state(&self) -> Option<Kind> {
+        match self.kind {
+            Kind::Approval | Kind::Question => Some(self.kind),
+            _ if self.working => Some(Kind::Running),
+            Kind::Running => Some(Kind::Running),
+            Kind::Completed | Kind::Failed if self.unread => Some(self.kind),
+            Kind::Idle | Kind::Completed | Kind::Failed => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's glob import brings its own `test` attribute.
+    use super::{AgentEntry, Kind, PathBuf, Provider, attention_count_tooltip};
+
+    fn entry(kind: Kind, unread: bool, working: bool) -> AgentEntry {
+        AgentEntry {
+            provider: Provider::default(),
+            title: String::new(),
+            local_id: String::new(),
+            kind,
+            unread,
+            working,
+            on_screen: false,
+            selected: false,
+            session_id: None,
+            cwd: PathBuf::new(),
+            transcript: None,
+            can_fork: false,
+        }
+    }
+
+    #[test]
+    fn a_row_says_what_its_turn_waits_for_before_that_it_works() {
+        // A live chat stopped on an approval or a question is still busy
+        // with its turn (`working`): the row shows what it waits for.
+        assert_eq!(
+            entry(Kind::Approval, true, true).state(),
+            Some(Kind::Approval)
+        );
+        assert_eq!(
+            entry(Kind::Question, true, true).state(),
+            Some(Kind::Question)
+        );
+        assert_eq!(
+            entry(Kind::Running, false, true).state(),
+            Some(Kind::Running)
+        );
+        // Busy in another process with an unread result here.
+        assert_eq!(
+            entry(Kind::Completed, true, true).state(),
+            Some(Kind::Running)
+        );
+        assert_eq!(
+            entry(Kind::Completed, true, false).state(),
+            Some(Kind::Completed)
+        );
+        assert_eq!(entry(Kind::Failed, true, false).state(), Some(Kind::Failed));
+        assert_eq!(entry(Kind::Completed, false, false).state(), None);
+        assert_eq!(entry(Kind::Idle, false, false).state(), None);
+    }
+
+    #[test]
+    fn a_count_names_what_it_counts() {
+        assert_eq!(
+            attention_count_tooltip(&[(Kind::Approval, 2), (Kind::Question, 1)]),
+            "Open the next conversation waiting for you (2 approvals, 1 question)"
+        );
+        assert_eq!(
+            attention_count_tooltip(&[(Kind::Failed, 1), (Kind::Completed, 3)]),
+            "Open the next result not read yet (1 failed, 3 finished)"
+        );
+    }
 }

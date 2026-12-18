@@ -166,6 +166,30 @@ right-click menu, change the text size of every embedded terminal by 1 pt
 (6–72 pt). The size picked is kept in `settings.json`
 (`terminal_font_size`); `cmd-0` forgets it and goes back to Ghostty's.
 
+## Scrollback
+
+Every terminal keeps the number of lines picked in Settings ▸ Agents ▸
+Terminal scrollback (`settings.json`: `terminal_scrollback`; 100,000 by
+default, `sg_terminal::DEFAULT_SCROLLBACK`). A change reaches open
+terminals at once; lowering it drops their oldest lines.
+
+libghostty-vt has two limits, and the first one reached wins: lines, and
+bytes. The byte limit defaults to 10 KB, rounded up to Ghostty's minimum
+of two pages, so in practice one page of history: about 560 lines at 120
+columns, 250 at 200. `Terminal::set_scrollback` lifts it
+(`Some(usize::MAX)`) and leaves the line limit in charge. Ghostty prunes
+whole pages, so the count is off by up to a page.
+
+Raw history costs about 1 KB a line at 120 columns and 1.7 KB at 200
+(100,000 lines: 100–170 MB). Ghostty compresses idle pages, and so does
+the view: once the terminal's compression activity token (it changes when
+the scrollback grows, scrolls, resizes or is trimmed) has held for 250 ms,
+it runs one incremental step every millisecond until the pass completes,
+on the main thread where the terminal lives (steps take microseconds to a
+fraction of a millisecond). Measured on source code with a few styles a
+line: 100,000 lines shrink to about 10 MB. Compressed history reads back
+transparently when scrolled to or selected.
+
 ## Status and attention
 
 Claude Code asks `OSC 7501 ; ?` (the program-status protocol). libghostty
@@ -230,6 +254,8 @@ in the selected worktree's folder (`app/terminal_panel.rs`).
   - OSC 7501 and OSC 777
   - render holds
   - a real child on a PTY (`stty size`)
+  - scrollback past Ghostty's byte limit, trimming, compressed history
+    reading back
 - Screenshot builds, light and dark: the real Claude Code 2.1.328 TUI in the
   panel. A prompt sent through `SUPERGIT_DEBUG_CHAT=prompt:` reaches Claude,
   and the tab shows "● running".

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 mod groups;
-pub use groups::WorktreeGroup;
+pub use groups::{Member, TreeGroup};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WindowRect {
@@ -67,6 +67,9 @@ pub struct WorktreeView {
     /// The Files panel: the folders open in its tree (their paths).
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub browser_dirs: std::collections::BTreeSet<String>,
+    /// The sidebar hides its conversations under its row (its chevron).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub conversations_folded: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -155,10 +158,10 @@ pub struct RepositoryView {
     /// What the review panel shows, or shows again when it opens.
     #[serde(deserialize_with = "review_tab_or_history")]
     pub review_tab: ReviewTab,
-    /// The sidebar's groups of this project's worktrees, in the tree's
-    /// order (`groups.rs`).
+    /// The sidebar's groups of this project's worktrees and conversations,
+    /// in the tree's order (`groups.rs`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub groups: Vec<WorktreeGroup>,
+    pub groups: Vec<TreeGroup>,
 }
 
 /// A panel this version does not know (an older or newer one's) reads as
@@ -233,6 +236,15 @@ impl RepositoryView {
         self.commit_files_width = finite(self.commit_files_width, 240.).clamp(140., 600.);
         self.terminal_height = finite(self.terminal_height, 280.).clamp(100., 2000.);
         self.sanitize_groups();
+    }
+
+    /// No agent outlives the app: once read back, none of the saved
+    /// conversations (Claude's or Codex's) still works or waits for an
+    /// approval or an answer. Unread results stay unread.
+    pub fn forget_live_states(&mut self) {
+        for conversation in self.conversations.values_mut().flatten() {
+            conversation.attention = conversation.attention.clone().restored();
+        }
     }
 }
 
@@ -328,17 +340,26 @@ pub fn load() -> Store {
             store.projects.sanitize();
             for view in store.repositories.values_mut() {
                 view.sanitize();
-                for conversations in view.conversations.values_mut() {
-                    for conversation in conversations.iter_mut().filter(|conversation| {
-                        conversation.provider.is_empty() || conversation.provider == "claude"
-                    }) {
-                        conversation.attention = conversation.attention.clone().restored();
-                    }
+                if !keep_live_states() {
+                    view.forget_live_states();
                 }
             }
             store
         })
         .unwrap_or_default()
+}
+
+/// `SUPERGIT_DEBUG_ATTENTION=keep` (screenshot builds): saved conversations
+/// keep the states they were saved in, live ones too, so that the sidebar
+/// shows every state from a written `workspace.json`.
+#[cfg(feature = "screenshot")]
+fn keep_live_states() -> bool {
+    std::env::var("SUPERGIT_DEBUG_ATTENTION").is_ok_and(|value| value == "keep")
+}
+
+#[cfg(not(feature = "screenshot"))]
+fn keep_live_states() -> bool {
+    false
 }
 
 /// Merge only the current repository, so other windows keep their own state.
@@ -399,6 +420,45 @@ mod tests {
                 .unwrap()
                 .repositories
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn saved_conversations_of_every_agent_come_back_neither_working_nor_waiting() {
+        use crate::attention::Kind;
+        let saved = |provider: &str, kind: Kind| {
+            let mut conversation = SavedConversation {
+                provider: provider.into(),
+                ..Default::default()
+            };
+            conversation.attention.set(kind, None);
+            conversation
+        };
+        let mut view = RepositoryView::default();
+        view.conversations.insert(
+            PathBuf::from("/wt"),
+            vec![
+                saved("codex", Kind::Running),
+                saved("codex", Kind::Approval),
+                saved("claude", Kind::Question),
+                saved("", Kind::Running),
+                saved("codex", Kind::Completed),
+            ],
+        );
+        view.forget_live_states();
+        let kinds: Vec<(Kind, bool)> = view.conversations[Path::new("/wt")]
+            .iter()
+            .map(|conversation| (conversation.attention.kind, conversation.attention.unread))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (Kind::Idle, false),
+                (Kind::Idle, false),
+                (Kind::Idle, false),
+                (Kind::Idle, false),
+                (Kind::Completed, true),
+            ]
         );
     }
 

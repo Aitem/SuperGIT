@@ -5,6 +5,7 @@
 
 //! The worktree's files as the file browser lists them.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -49,8 +50,12 @@ fn file(path: &str, kind: FileKind) -> WorktreeFile {
     }
 }
 
+fn open(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|path| path.to_string()).collect()
+}
+
 #[test]
-fn tracked_and_untracked_files_without_ignored_or_deleted_ones() {
+fn tracked_untracked_and_ignored_files_without_deleted_ones() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     git(root, &["init", "-q", "-b", "main"]);
@@ -65,16 +70,49 @@ fn tracked_and_untracked_files_without_ignored_or_deleted_ones() {
     write(root, "target/debug/app", "ignored\n");
     write(root, "build.log", "ignored\n");
 
-    let listing = list_files(root).unwrap();
+    write(root, "target/release/app", "ignored\n");
+    write(root, "target/CACHEDIR.TAG", "ignored\n");
+
+    // An ignored folder is one entry while it is closed.
+    let listing = list_files(root, &open(&[])).unwrap();
     assert!(!listing.truncated);
     assert_eq!(
         listing.files,
         vec![
             file(".gitignore", FileKind::Tracked),
+            file("build.log", FileKind::Ignored),
             file("notes/new file.txt", FileKind::Untracked),
             file("src/main.rs", FileKind::Tracked),
+            file("target/", FileKind::IgnoredDir),
             file("Документы/заметка.md", FileKind::Tracked),
         ]
+    );
+
+    // Open, it lists one level; an open folder inside it its own too.
+    let listing = list_files(root, &open(&["target", "target/debug"])).unwrap();
+    let target: Vec<WorktreeFile> = listing
+        .files
+        .into_iter()
+        .filter(|file| file.path.starts_with("target"))
+        .collect();
+    assert_eq!(
+        target,
+        vec![
+            file("target/", FileKind::IgnoredDir),
+            file("target/CACHEDIR.TAG", FileKind::Ignored),
+            file("target/debug/", FileKind::IgnoredDir),
+            file("target/debug/app", FileKind::Ignored),
+            file("target/release/", FileKind::IgnoredDir),
+        ]
+    );
+
+    // A folder open inside a closed one stays unlisted.
+    let listing = list_files(root, &open(&["target/debug"])).unwrap();
+    assert!(
+        !listing
+            .files
+            .iter()
+            .any(|file| file.path.starts_with("target/d"))
     );
 }
 
@@ -105,7 +143,7 @@ fn a_submodule_is_one_entry() {
     git(&app, &["add", "."]);
     git(&app, &["commit", "-qm", "app"]);
 
-    let listing = list_files(&app).unwrap();
+    let listing = list_files(&app, &open(&[])).unwrap();
     assert_eq!(
         listing.files,
         vec![
@@ -117,7 +155,7 @@ fn a_submodule_is_one_entry() {
 }
 
 #[test]
-fn a_folder_without_git_lists_its_files_minus_what_its_ignore_files_ignore() {
+fn a_folder_without_git_marks_what_its_ignore_files_ignore() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     write(root, ".gitignore", "target/\n*.log\n");
@@ -134,25 +172,29 @@ fn a_folder_without_git_lists_its_files_minus_what_its_ignore_files_ignore() {
     // Listed, not followed.
     std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
 
-    let listing = list_folder_files(root).unwrap();
+    let listing = list_folder_files(root, &open(&["vendor/lib/dist"])).unwrap();
     assert!(!listing.truncated);
+    let untracked = |path| file(path, FileKind::Untracked);
     assert_eq!(
         listing.files,
         [
-            ".config/settings.toml",
-            ".gitignore",
-            "link",
-            "src/main.rs",
-            "vendor/lib/.gitignore",
-            "vendor/lib/lib.rs",
-            "Документы/заметка.md",
+            untracked(".config/settings.toml"),
+            untracked(".gitignore"),
+            file("build.log", FileKind::Ignored),
+            untracked("link"),
+            untracked("src/main.rs"),
+            file("target/", FileKind::IgnoredDir),
+            untracked("vendor/lib/.gitignore"),
+            file("vendor/lib/dist/", FileKind::IgnoredDir),
+            file("vendor/lib/dist/out.js", FileKind::Ignored),
+            untracked("vendor/lib/lib.rs"),
+            untracked("Документы/заметка.md"),
         ]
-        .map(|path| file(path, FileKind::Untracked))
     );
 }
 
 #[test]
 fn a_missing_folder_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(list_folder_files(&dir.path().join("gone")).is_err());
+    assert!(list_folder_files(&dir.path().join("gone"), &open(&[])).is_err());
 }

@@ -51,7 +51,8 @@ Platform differences stay behind small seams; keep both working:
 crates/
   sg_git/      git core: worktrees, status, log, diffs (git CLI, porcelain -z);
                difftastic.rs runs the optional `difft` and aligns its JSON;
-               submodule.rs inlines changed submodules' own diffs
+               submodule.rs inlines changed submodules' own diffs;
+               file_history.rs: a file's commits, content at one, blame
   sg_github/   pull requests and issues through the `gh` CLI
   sg_agents/   provider-neutral agent layer: `Provider`, chat model
                (chat.rs: Conversation/Item/PermissionRequest), `AgentProcess`
@@ -208,6 +209,16 @@ launches the TUI with nothing typed in. Design notes: docs/EMBEDDED_TERMINAL.md.
   theme's mono font. Colors stay the app's. `cmd-=`/`cmd-+`, `cmd--`,
   `cmd-0` in the `Terminal` context (and its right-click menu) step the
   size of every terminal by 1 pt (6–72), saved as `terminal_font_size`.
+- Scrollback: Settings ▸ Agents ▸ Terminal scrollback (1,000 to 1,000,000
+  lines; `settings.json` `terminal_scrollback`, absent =
+  `sg_terminal::DEFAULT_SCROLLBACK`, 100,000), every terminal, open ones
+  at once (`terminal::Scrollback` global). `Terminal::set_scrollback`
+  sets Ghostty's line limit and lifts its byte limit: that one defaults
+  to 10 KB, rounded up to a page, and cut history to a few hundred
+  lines. Lines cost ~1–1.7 KB raw (120–200 columns); a view compresses
+  its history as Ghostty does (`compress_when_idle`: once the
+  scrollback's `Activity` holds 250 ms, one incremental step a
+  millisecond), about tenfold: 100,000 lines of code ≈ 10 MB.
 - Terminal panel (`app/terminal_panel.rs`): `cmd-j` / View ▸ Toggle
   Terminal / the status bar's Terminal button / the sidebar's "⋯" menu show
   the user's shell under the review, one per worktree in its folder; shells
@@ -458,10 +469,13 @@ real (unfocused) window — keep them few, the user may be working.
 `SUPERGIT_DEBUG_FILE=<path>` (screenshot builds, with `SUPERGIT_TAB=files`)
 shows that file of the worktree, its folders open, and
 `SUPERGIT_DEBUG_FILES_SEARCH=<query>` starts the tree's search with it;
+`SUPERGIT_DEBUG_FILE_BLAME=1` shows that file's blame,
+`SUPERGIT_DEBUG_FILE_VERSION=<steps>` its versions that many steps back
+and `SUPERGIT_DEBUG_FILE_VERSIONS_PICKER=1` their picker;
 `SUPERGIT_CHANGES_TREE=1` (screenshot builds) shows the Changes list as a tree;
 `SUPERGIT_DEBUG_REBASE=<branch>` (screenshot builds) opens the Rebase dialog;
-`SUPERGIT_DEBUG_CLEANUP=<branch>` (screenshot builds) opens the Delete preview
-for that branch's worktree, `SUPERGIT_DEBUG_CLEANUP_CONFIRM=delete|anyway`
+`SUPERGIT_DEBUG_CLEANUP=<branch>` (screenshot builds; or the worktree
+folder's name) opens the Delete preview for that worktree, `SUPERGIT_DEBUG_CLEANUP_CONFIRM=delete|anyway`
 presses that button three seconds later (the results dialog);
 `SUPERGIT_DEBUG_COMMIT=<sha prefix>` (screenshot builds) selects that History
 commit two seconds after startup, like a click;
@@ -552,6 +566,21 @@ never commit, push or create worktrees there without asking.
   "Copied"), in markdown `Clipboard` via `code_block_actions` (as the
   chat's code blocks). Tooltips cannot be selected: never let such text
   live only in a tooltip.
+- **Zoom** (`zoom.rs`): View ▸ Actual Size / Zoom In / Zoom Out
+  (`MOD-0`, `MOD-+`, `MOD--`; inside a terminal those keys size its
+  text instead), saved as `settings.json` `zoom`. GPUI has no window
+  zoom: the theme's `font_size` (the rem) scales gpui-kit's components
+  and all rem-sized text, and the app's own lengths are layout units
+  through `crate::zoom::px`, imported over `gpui_kit::px` in `app.rs`,
+  `chat.rs` and a few modules beside them (submodules inherit it).
+  Lengths the window measures (viewport, split panel sizes) come back
+  through `zoom::units`; saved panel sizes are layout units. Window
+  geometry, synthetic mouse events, hairlines and the native window
+  buttons' inset stay `gpui_kit::px`. A zoom change rebuilds the split
+  panels' states (they keep points) and refreshes a CSV table's columns.
+  Screenshot checks: `{"zoom":1.25}` in the profile's `settings.json`,
+  or `SUPERGIT_DEBUG_ZOOM=in,in` (also `out`, `reset`) to zoom while
+  running.
 - **Icons**: gpui-kit embeds only its default icon set; any other
   `IconName` (lucide) draws nothing until it is listed in
   `icons::ExtraIcons` (and in the `icons_used_by_the_app_are_embedded`
@@ -594,12 +623,16 @@ never commit, push or create worktrees there without asking.
   History starts on the tree alone. History loads only while it is on
   screen.
 - **Files plugin** (`app/files.rs`, `cmd-shift-e`): the worktree's files as a
-  tree (`sg_git::list_files`: tracked + untracked not ignored; in a folder
-  project `sg_git::list_folder_files` walks it, hidden files included,
-  minus what its `.gitignore`/`.ignore` files and Git's global excludes
-  ignore and nested `.git` folders; folders
+  tree (`sg_git::list_files`: tracked, untracked and ignored, `git ls-files
+  --ignored --directory`: a folder ignored whole is one entry, its path
+  ending in `/` (`FileKind::IgnoredDir`), its contents read one level at a
+  time while it is open in `browser_dirs` (opening it lists at once); in a
+  folder project `sg_git::list_folder_files` walks it, hidden files
+  included, its `.gitignore`/`.ignore` files and Git's global excludes
+  deciding what is ignored, nested `.git` folders left out; folders
   closed until opened, a `uniform_list`), searchable by path; changed
-  files carry their status letter, folders holding changes a dot. A file
+  files carry their status letter, folders holding changes a dot, ignored
+  entries a dimmed name and, where the ignoring starts, an eye-off mark. A file
   picked in it opens right of it under the file's bar (path, wrap,
   Markdown view, open, close), level with the tree's search bar; the
   bar's first button hides the tree, and the file and its bar take the
@@ -607,12 +640,33 @@ never commit, push or create worktrees there without asking.
   colors via `syntax::language_name`, line numbers, `cmd-f`), Markdown
   rendered (relative images beside the file) and CSV/TSV as a table
   (`app/files/csv.rs`: parsed where the file is read, gpui-component's
-  `DataTable`, the first row the header, numbers aligned right, `MOD-c`
-  copies the picked cell, row or column), or as source. Listing and
+  `DataTable`, the first row the header, numbers aligned right; a click
+  on a header sorts: ascending, descending, the file's order, worked out
+  off the main thread, numbers by value, text with digits by value, the
+  `#` column keeping the file's row numbers; cells picked as in a
+  spreadsheet by the cells themselves, the table's own one-at-a-time
+  selection and sort buttons off: click, drag, Shift-click, row numbers,
+  a drag over headers or a Shift-click on one, `#` or `MOD-a` for all;
+  `MOD-c` or the right-click menu copies them as tab-separated values,
+  in the order shown), or as source. Listing and
   file are read again each poll while the panel shows (the code keeps its
   scroll; a listing that took long waits twenty times as long, `list_took`); open folders and the shown file are saved per worktree
   (`WorktreeView::browser_dirs`, `browser_file`). Over 2 MB, binary
   (a NUL in the first 8000 bytes) and submodules show a note instead.
+  In a repository the file's bar also toggles blame and versions
+  (`app/files/versions.rs`, `sg_git::file_history`/`file_at`/`blame`).
+  Blame (`MOD-alt-b`): a column left of the code, painted in a `canvas`
+  level with the editor's rows as they are that frame (the editor's
+  `text_bounds()` already holds its scroll; wrap is off beside it): per
+  change its author and age, then its subject, a bar bluer the newer;
+  the working tree's text is blamed as read (`--contents -`), so lines
+  match. A click shows that commit's version; right click: the version
+  before, Open Commit in History, Copy Commit ID. Versions
+  (`MOD-alt-v`), Emacs' git-timemachine: a bar under the file's with
+  Older / Newer (`MOD-alt-[` / `MOD-alt-]`), a picker of every version
+  (`git log --follow`, newest first; the working tree's file is a step
+  only while it differs from its last commit) and the commit shown;
+  blame follows the version. Neither is saved.
 - **Pull requests and Issues plugins** (`app/pulls.rs`, `app/issues.rs`): a list
   (search bar, then "This worktree · n" / "All · n") whose row opens the
   item in the list's place, the panel's full width (`app/drill.rs`): the
@@ -659,20 +713,34 @@ never commit, push or create worktrees there without asking.
   does (`NAME_START`): the main checkout's conversation marks and the
   linked worktrees' status dots under its first letter, then each
   worktree's type icon (a branch, a house for `main`/`master`) with its
-  conversations' marks under it.
-- **Worktree groups** (`app/sidebar/groups.rs`, `workspace/groups.rs`):
-  the user's groups of a project's worktrees ("Review pending"), saved
-  per repository (`RepositoryView::groups`: id, name, folded, worktree
-  paths; one group per worktree at most). The tree draws the worktrees in
-  no group under the project's row, then each group (a header like
-  Completed's: chevron, name · count, folded the most urgent signal of
-  its worktrees), then Completed, which takes completed worktrees from
-  their groups (they come back when active again); Git's order inside
-  each. Drag a worktree row onto a group (anywhere in its section) to put
-  it there, onto the project's top section to take it out; drag a
-  group's header onto another group to reorder (`DraggedWorktree`,
-  `DraggedGroup`, drops only within one project). Changes to a project
-  that is not open are saved too (`change_view` → `views_changed`).
+  conversations' marks under it. A worktree's row ends in a chevron, under
+  the project's, that folds its conversations
+  (`WorktreeView::conversations_folded`); rows without conversations keep
+  its place empty.
+  A project scrolled past keeps its row pinned at the tree's top
+  (`sticky::pinned_child` on the tree's `ScrollHandle`; GPUI has no
+  `position: sticky`), until the next project's row pushes it away.
+- **Groups** (`app/sidebar/groups.rs`, `workspace/groups.rs`): the
+  user's groups of a project's worktrees and conversations ("Review
+  pending"), saved per repository (`RepositoryView::groups`: `TreeGroup`
+  with id, name, folded, worktree paths and conversations as (worktree
+  path, `local_id`); a `Member` is in one group at most). The tree draws
+  the worktrees in no group under the project's row, then each group (a
+  header like Completed's: chevron, name · count, folded the most urgent
+  signal of what it holds; then its conversations in the order they came,
+  each naming its worktree after the title, then its worktrees in Git's
+  order), then Completed, which takes completed worktrees from their
+  groups (they come back when active again); a grouped conversation stays
+  in its group whatever its worktree does. A conversation in a group no
+  longer shows under its worktree (the main checkout's too). Drag a
+  worktree's or a conversation's row onto a group (anywhere in its
+  section) to put it there, onto the project's top section to take it
+  out; drag a group's header onto another group to reorder
+  (`DraggedMember`, `DraggedGroup`, drops only within one project).
+  Closing a conversation or deleting its worktree takes it out of its
+  group. Folder projects have groups too, of their conversations. Changes
+  to a project that is not open are saved too (`change_view` →
+  `views_changed`).
 - **Folder projects**: a folder in no repository (`sg_git::Repo::find`
   → `None`: no `.git` in or above it, decided from files, not Git's
   translated messages) opens as `model::Project::Folder`: `self.folder`
@@ -691,17 +759,37 @@ never commit, push or create worktrees there without asking.
 - **Agents in the sidebar**: under each worktree, a row per conversation
   that has started (`sidebar.rs` `agents_in`: the live chats once the
   worktree was open, else the saved ones): the agent's mark (in its colors
-  while it works), the title, the state's icon; a click opens it
+  while it works), the title, the state's mark (`AgentEntry::state`: an
+  approval or a question before "working", which a live chat stopped on
+  one still is); a click opens it
   (`open_project_attention`) under the worktree's header. The tree has one
   selection: the conversation picked last in the tree (`tree_agent`) while
-  it is on screen, else the worktree.
+  it is on screen, else the worktree. A conversation's title takes its
+  state's color (waiting for an approval or an answer: warning, failed:
+  danger, an unread result: success, working: blue; else muted; a
+  selected row keeps the foreground, the light status colors fail AA on
+  the selection). Waiting, failed or unread also get a bar in that color
+  at the sidebar's left edge and a bold title; working a spinner; never a
+  tinted background (names read worse on it). Spinners turn a step at a time
+  (`SpinnerClock`, 8 redraws a second while one is drawn), never as a GPUI
+  animation: that redraws the whole window every frame for as long as any
+  agent works. The sidebar's header shows, right of the app's name (which
+  keeps its room first, so it never comes and goes with them), three counts
+  across the window's projects (`window_attention`, `COUNT_GROUPS`):
+  waiting for you, results not read yet, working, the least urgent dropped
+  first in a narrow header; a click opens the next one
+  (`open_next_attention`, also the "⋯" menu's items). A restart
+  forgets saved live states of every agent (`forget_live_states`);
+  `SUPERGIT_DEBUG_ATTENTION=keep` (screenshot builds) keeps them, to see
+  every state from a written `workspace.json`.
 - **Tree menus** (`app/tree_menus.rs`, right click): repository = main
   checkout (New Worktree…, New Group, new conversations,
   open/reveal/terminal, Copy Path, Remove from Projects), worktree (new
   conversations, Rebase, open, copy path/branch, Move to Group ▸, Keep
   Active, Delete Worktree… → the cleanup preview), group (Rename…, Move
-  Up / Down, Delete Group: its worktrees stay), conversation (Rename…, Fork, Mark as Read, copy session id / resume
-  command, reveal transcript, Close). Rows of a project that is not open get only
+  Up / Down, Delete Group: what it held stays), conversation (Rename…,
+  Fork, Mark as Read, copy session id / resume command, reveal
+  transcript, Move to Group ▸, Close). Rows of a project that is not open get only
   what needs no open project. Close stops the agent and drops the row; the
   transcript stays where the agent keeps it. Fork: `ChatSession::fork_seed` →
   `restore` with `fork_from` = the original's id; it shows that history and
@@ -729,6 +817,22 @@ never commit, push or create worktrees there without asking.
   = the agent's title again). The name is SuperGIT's
   (`SavedConversation::name`, `ChatSession::set_name`; `title` stays the
   agent's): transcripts are not written.
+- **Vim mode** (Settings ▸ Agents ▸ Vim mode, `settings.json`
+  `vim_mode`): vim keys in the chat's composer. `vim.rs` (+ `vim/text.rs`)
+  knows no GPUI: the text and selection go in with a key, one edit, a
+  selection and the text box's undo/redo come out; its cases
+  (`vim/tests.rs`) were checked against vim 9.1 (`vim -s`, keys as
+  typed). `chat/vim_keys.rs` takes the focused composer's keys with
+  `cx.intercept_keystrokes` (before bindings and the text box), applies
+  the edit with `replace` (one undo step) and sends `u` / Ctrl-R to the
+  text box's Undo / Redo. Insert mode leaves every key but Escape to the
+  text box; Enter sends in Normal mode too. A non-Latin layout's keys run
+  commands as their US-layout keys (`Key::Layout`: `в` is `d`), what `f`
+  `t` `r` take stays as typed. One register for all composers, not the
+  clipboard. Screenshot check: `{"vim_mode":true}` in the profile, then
+  `SUPERGIT_DEBUG_CHAT=new SUPERGIT_DEBUG_KEYS="h i escape b v e"`
+  (`в:d`: `в` on `d`'s key) types them 3 s in and prints the composer
+  (`VISUAL "[hi]"`).
 - **Panel lines**: a resizable split draws the line between its panels
   itself (gpui-component's resize handle, in the first pixel of the panel
   after it). A panel beside a handle draws no border on that side, or the
@@ -777,6 +881,13 @@ never commit, push or create worktrees there without asking.
   data, not from the rows on screen. Screenshot checks: write
   `{"diff_layout":"split","difftastic":true}` to
   `$SUPERGIT_STATE_DIR/settings.json`.
+  The file at a diff's top keeps its header pinned (`sticky.rs`), pushed
+  up by the next one: difftastic's from its own list; the line diff
+  (gpui-component's `Diff` keeps its list private) from a probe in each
+  header's prefix slot and, between headers, the wheel turns since
+  (`DiffPin`; the copy is `app/pinned_header.rs`). What moves the diff
+  otherwise (scrollbar, keys, a dragged selection) leaves no header
+  pinned until one is in sight: never a wrong file.
 - **Submodules**: every patch is `git diff` with `PATCH_OPTIONS`
   (`--submodule=short`, explicit `a/` `b/` prefixes — user config must not
   change the format), then `sg_git::inline_submodules` finds the
@@ -793,7 +904,9 @@ never commit, push or create worktrees there without asking.
   only after checking every checkout (nested too) has no uncommitted
   changes, no commits no remote has and no stash. The Delete preview runs
   `sg_git::cleanup_check` first (local changes, submodule work, the
-  branch's commits its base lacks and those no remote has) and offers
+  branch's commits its base lacks and those no remote has; on a detached
+  HEAD there is no branch to delete, and commits no branch, tag or remote
+  has are unsaved work) and offers
   Delete anyway (`CleanupPolicy::force`: skips those checks and deletes the
   branch whatever it holds; never automatic; main, locked and protected
   stay refused). A kept branch's card offers Delete branch

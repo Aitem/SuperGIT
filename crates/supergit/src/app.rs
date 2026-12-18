@@ -9,10 +9,14 @@ mod drill;
 pub(crate) use drill::BACK_KEYS;
 mod edit;
 mod files;
-pub(crate) use files::{CopyTableSelection, TABLE_KEY_CONTEXT, ToggleFiles};
+pub(crate) use files::{
+    CopyTableSelection, NewerFileVersion, OlderFileVersion, SelectAllCells, TABLE_KEY_CONTEXT,
+    ToggleBlame, ToggleFileVersions, ToggleFiles,
+};
 mod issue_worktree;
 mod issues;
 mod limits;
+mod pinned_header;
 mod projects;
 mod pulls;
 mod radio;
@@ -57,6 +61,8 @@ use sg_git::{
 use sg_github::{PrState, PullRequest};
 
 use crate::agent_context::{self, Attachment};
+// Layout lengths scale with the app's zoom; `gpui_kit::px` where they must
+// not (window geometry, the native window buttons, synthetic events).
 use crate::attention::Kind;
 use crate::avatars;
 use crate::chat::{ChatEvent, ChatSession};
@@ -69,8 +75,9 @@ use crate::notifications;
 use crate::settings::DiffLayout;
 use crate::switcher::{self, Destination, Entry};
 use crate::workspace::{
-    self, RepositoryView, ReviewPosition, ReviewTab, WindowRect, WorktreeGroup,
+    self, Member, RepositoryView, ReviewPosition, ReviewTab, TreeGroup, WindowRect,
 };
+use crate::zoom::{self, px};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Network requests run independently so they cannot delay local refreshes.
@@ -254,7 +261,8 @@ pub struct SuperGitApp {
     views_changed: HashSet<PathBuf>,
     notified: HashMap<String, u64>,
     pending_notification: Option<notifications::Target>,
-    attention_cursor: HashMap<Kind, usize>,
+    /// Turns the sidebar's spinners a step at a time (`sidebar::SpinnerClock`).
+    spinner: sidebar::SpinnerClock,
     base_inputs: HashMap<PathBuf, Entity<InputState>>,
     switcher_input: Entity<InputState>,
     switcher: Option<Switcher>,
@@ -291,6 +299,10 @@ pub struct SuperGitApp {
     changes_diff: Entity<DiffState>,
     /// The sidebar's width (window-wide, not per project).
     sidebar_layout: Entity<ResizableState>,
+    /// The sidebar's tree: its top project's row stays in sight.
+    sidebar_scroll: ScrollHandle,
+    /// The line diffs' pinned file headers, by `FileList`.
+    diff_pins: [std::rc::Rc<crate::sticky::DiffPin>; 3],
     /// The conversation and the review panel right of it.
     review_layout: Entity<ResizableState>,
     changes_layout: Entity<ResizableState>,
@@ -534,7 +546,7 @@ impl SuperGitApp {
             views_changed: HashSet::new(),
             notified: HashMap::new(),
             pending_notification: None,
-            attention_cursor: HashMap::new(),
+            spinner: Default::default(),
             base_inputs: HashMap::new(),
             switcher_input,
             switcher: None,
@@ -559,6 +571,8 @@ impl SuperGitApp {
             history: History::default(),
             changes_diff,
             sidebar_layout: cx.new(|_| ResizableState::default()),
+            sidebar_scroll: ScrollHandle::new(),
+            diff_pins: Default::default(),
             review_layout: cx.new(|_| ResizableState::default()),
             changes_layout: cx.new(|_| ResizableState::default()),
             history_layout: cx.new(|_| ResizableState::default()),
@@ -639,6 +653,8 @@ impl SuperGitApp {
             this.focus_handle.focus(window, cx);
         });
         this._subscriptions.push(focus_lost);
+        let zoomed = cx.observe_global::<zoom::Zoom>(|this, cx| this.zoom_changed(cx));
+        this._subscriptions.push(zoomed);
         this.detect_difftastic(cx);
         this.focus_handle.focus(window, cx);
         this.start_polling(cx);
@@ -658,7 +674,7 @@ impl SuperGitApp {
                 .read(cx)
                 .sizes()
                 .get(1)
-                .map(|v| v.as_f32())
+                .map(|v| zoom::units(*v))
                 .unwrap_or(self.repository_view().review_width)
                 .clamp(REVIEW_MIN, review_max)
         } else {
@@ -676,7 +692,7 @@ impl SuperGitApp {
         } else {
             0.
         };
-        window.viewport_size().width.as_f32() - self.sidebar_width(cx) - rail
+        zoom::units(window.viewport_size().width) - self.sidebar_width(cx) - rail
     }
 
     /// The review panel is on screen: right of the conversation, or in its
@@ -966,11 +982,12 @@ impl SuperGitApp {
             }
         });
         if let Some(position) = position {
-            let state = if commit {
-                &self.commit_diff
+            let (state, list) = if commit {
+                (&self.commit_diff, FileList::Commit)
             } else {
-                &self.changes_diff
+                (&self.changes_diff, FileList::Changes)
             };
+            self.diff_jumped_to(list, &position.path, cx);
             state.update(cx, |state, cx| {
                 state.scroll_to_line(
                     DiffLinePosition::new(
@@ -1091,7 +1108,12 @@ impl SuperGitApp {
         } else {
             0
         };
-        let Some(width) = state.read(cx).sizes().get(ix).map(|width| width.as_f32()) else {
+        let Some(width) = state
+            .read(cx)
+            .sizes()
+            .get(ix)
+            .map(|width| zoom::units(*width))
+        else {
             return;
         };
         let Some(view) = self.repository_view_mut() else {
@@ -1684,6 +1706,7 @@ impl SuperGitApp {
         };
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
+            let px = gpui_kit::px;
             let (from, to) = (point(px(x1), px(y1)), point(px(x2), px(y2)));
             let middle = point((from.x + to.x) / 2., (from.y + to.y) / 2.);
             let move_to = |position, pressed_button| {
@@ -1772,7 +1795,7 @@ impl SuperGitApp {
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             for (x, y, dy, count) in runs {
-                let position = point(px(x), px(y));
+                let position = point(gpui_kit::px(x), gpui_kit::px(y));
                 let _ = window.update(cx, |_, window, cx| {
                     window.draw(cx).clear(cx);
                     window.dispatch_event(
@@ -1790,7 +1813,10 @@ impl SuperGitApp {
                         window.dispatch_event(
                             PlatformInput::Scroll(ScrollEvent {
                                 position,
-                                delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+                                delta: ScrollDelta::Pixels(point(
+                                    gpui_kit::px(0.),
+                                    gpui_kit::px(dy),
+                                )),
                                 ..Default::default()
                             }),
                             cx,
@@ -1829,6 +1855,50 @@ impl SuperGitApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = this.update(cx, |this, cx| this.select_commit(sha, cx));
+        })
+        .detach();
+    }
+
+    /// Screenshot builds only: `SUPERGIT_DEBUG_KEYS="h i escape b"` (with
+    /// `SUPERGIT_DEBUG_CHAT=new`) types those keystrokes into the new
+    /// conversation's composer three seconds later, a frame after each
+    /// (`в:d`: `в` typed on `d`'s key, as in another layout), and prints
+    /// the composer then.
+    #[cfg(feature = "screenshot")]
+    fn debug_type_keys(&self, keys: String, cx: &mut Context<Self>) {
+        let (Some(chat), Some(window)) = (self.active_chat_entity(), cx.windows().first().copied())
+        else {
+            return;
+        };
+        // Once per screenshot run; `Keystroke::parse` wants it for good.
+        let keys: &'static str = keys.leak();
+        let keystrokes: Vec<Keystroke> = keys
+            .split_whitespace()
+            .filter_map(|token| match token.split_once(':') {
+                Some((typed, key)) if !typed.is_empty() && !key.is_empty() => Some(Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: key.to_string(),
+                    key_char: Some(typed.to_string()),
+                }),
+                _ => Keystroke::parse(token)
+                    .inspect_err(|error| eprintln!("SUPERGIT_DEBUG_KEYS: {token}: {error}"))
+                    .ok(),
+            })
+            .collect();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = window.update(cx, |_, window, cx| {
+                chat.update(cx, |chat, cx| chat.focus(window, cx));
+                window.draw(cx).clear(cx);
+                for keystroke in keystrokes {
+                    window.dispatch_keystroke(keystroke, cx);
+                    window.draw(cx).clear(cx);
+                }
+                eprintln!(
+                    "SUPERGIT_DEBUG_KEYS composer: {}",
+                    chat.read(cx).debug_composer(cx)
+                );
+            });
         })
         .detach();
     }
@@ -1894,6 +1964,9 @@ impl SuperGitApp {
                         .and_then(|a| Provider::parse(&a));
                     if spec == "new" {
                         app.new_chat_with(agent.unwrap_or_else(default_provider), window, cx);
+                        if let Ok(keys) = std::env::var("SUPERGIT_DEBUG_KEYS") {
+                            app.debug_type_keys(keys, cx);
+                        }
                     } else if spec == "resume" {
                         if let Some(s) = app.selected_info().and_then(|i| {
                             i.sessions
@@ -2267,6 +2340,25 @@ impl SuperGitApp {
         cx.notify();
     }
 
+    /// The app's zoom changed (`zoom.rs`). Split panels keep their sizes in
+    /// the window's points: they take their saved sizes again, at the new
+    /// zoom.
+    fn zoom_changed(&mut self, cx: &mut Context<Self>) {
+        for layout in [
+            &mut self.sidebar_layout,
+            &mut self.review_layout,
+            &mut self.changes_layout,
+            &mut self.history_layout,
+            &mut self.commit_files_layout,
+            &mut self.pulls.files_layout,
+        ] {
+            *layout = cx.new(|_| ResizableState::default());
+        }
+        self.terminal_panel.reset_layout(cx);
+        self.browser.rezoom(cx);
+        self.flash(format!("Zoom {}%", zoom::percent()), false, cx);
+    }
+
     fn flash(&mut self, message: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
         let message = message
             .into()
@@ -2618,69 +2710,6 @@ impl SuperGitApp {
             .map(WorktreeInfo::name)
             .unwrap_or_else(|| projects::project_name(worktree));
         format!("{project} / {name}")
-    }
-
-    fn attention_entries(&self, kind: Kind, cx: &App) -> Vec<Entry> {
-        self.navigation_entries(cx)
-            .into_iter()
-            .filter(|entry| {
-                let Destination::Conversation(id) = &entry.destination else {
-                    return false;
-                };
-                let state = self
-                    .chats
-                    .get(&entry.path)
-                    .and_then(|chats| chats.iter().find(|chat| chat.read(cx).local_id() == id))
-                    .map(|chat| chat.read(cx).attention())
-                    .or_else(|| {
-                        self.repository_view()
-                            .conversations
-                            .get(&entry.path)
-                            .and_then(|chats| chats.iter().find(|chat| chat.local_id == *id))
-                            .map(|chat| &chat.attention)
-                    });
-                state.is_some_and(|state| state.kind == kind && (kind.is_live() || state.unread))
-            })
-            .collect()
-    }
-
-    fn attention_count(&self, kind: Kind, cx: &App) -> usize {
-        self.worktrees
-            .iter()
-            .map(|info| {
-                if let Some(chats) = self.chats.get(info.path()) {
-                    chats
-                        .iter()
-                        .filter(|chat| {
-                            let state = chat.read(cx).attention();
-                            state.kind == kind && (kind.is_live() || state.unread)
-                        })
-                        .count()
-                } else {
-                    self.repository_view()
-                        .conversations
-                        .get(info.path())
-                        .into_iter()
-                        .flatten()
-                        .filter(|chat| native_provider(&chat.provider))
-                        .filter(|chat| {
-                            chat.attention.kind == kind && (kind.is_live() || chat.attention.unread)
-                        })
-                        .count()
-                }
-            })
-            .sum()
-    }
-
-    fn open_attention(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
-        let entries = self.attention_entries(kind, cx);
-        if entries.is_empty() {
-            return;
-        }
-        let cursor = self.attention_cursor.entry(kind).or_default();
-        let entry = entries[*cursor % entries.len()].clone();
-        *cursor += 1;
-        self.open_destination(entry, window, cx);
     }
 
     pub fn open_notification(
@@ -3412,7 +3441,9 @@ impl SuperGitApp {
         let theme = cx.theme();
         header_row(theme)
             .px_4()
-            .when(window_buttons, |row| row.pl(px(WINDOW_BUTTONS_INSET)))
+            .when(window_buttons, |row| {
+                row.pl(gpui_kit::px(WINDOW_BUTTONS_INSET))
+            })
             .child(
                 div()
                     .min_w_0()
@@ -3469,7 +3500,8 @@ impl SuperGitApp {
                     return tree;
                 }
                 // The commit pane keeps at least 160px.
-                let max = (window.viewport_size().height.as_f32() - RAIL_WIDTH - 200.).max(120.);
+                let max =
+                    (zoom::units(window.viewport_size().height) - RAIL_WIDTH - 200.).max(120.);
                 let commit = self.render_commit_pane(width, cx);
                 v_resizable("history-layout")
                     .with_state(&self.history_layout)
@@ -3605,7 +3637,9 @@ impl SuperGitApp {
 
         header_row(theme)
             .px_4()
-            .when(window_buttons, |row| row.pl(px(WINDOW_BUTTONS_INSET)))
+            .when(window_buttons, |row| {
+                row.pl(gpui_kit::px(WINDOW_BUTTONS_INSET))
+            })
             .gap_4()
             .child(
                 h_flex()
@@ -4064,49 +4098,91 @@ impl SuperGitApp {
         // A PR whose commits are not local keeps the line diff.
         let difftastic =
             self.difftastic_active() && !(list == FileList::Pull && self.pr_difft_unavailable());
-        let content = if difftastic {
-            match list {
+        let pin = self.diff_pin(list).clone();
+        let (content, pinned) = if difftastic {
+            let content = match list {
                 FileList::Changes => self.changes_difft.clone().into_any_element(),
                 FileList::Commit => self.commit_difft.clone().into_any_element(),
                 FileList::Pull => self.pulls.difft.clone().into_any_element(),
-            }
-        } else {
-            let state = match list {
-                FileList::Changes => &self.changes_diff,
-                FileList::Commit => &self.commit_diff,
-                FileList::Pull => &self.pulls.diff,
             };
+            (content, None)
+        } else {
+            let state = self.diff_state(list);
             // Split wraps long lines so each side keeps half the width, as
             // on GitHub; Unified scrolls sideways instead.
             let diff = Diff::new(state)
                 .line_number(true)
                 .soft_wrap(self.diff_layout == DiffLayout::Split);
-            // A commit's pane needs to know when the diff shows its top.
-            let diff = match (list, state.read(cx).files().first()) {
-                (FileList::Commit, Some(first)) => {
-                    let first = first.path().clone();
-                    let chain = self.commit_chain.clone();
-                    diff.render_header_prefix(move |file, _, _| {
-                        if *file.path() == first {
-                            commit_pane::ScrollChain::header_probe(&chain)
-                        } else {
-                            div().absolute().into_any_element()
-                        }
-                    })
-                }
-                _ => diff,
-            };
-            self.with_review_cards(diff, list, cx).into_any_element()
+            let files = state.read(cx).files();
+            // The file at the top keeps its header in sight: each header
+            // says where it is, and a commit's pane also needs to know
+            // when the diff shows its top.
+            let pinned_file = pin.begin(files);
+            let index: HashMap<SharedString, usize> = files
+                .iter()
+                .enumerate()
+                .map(|(ix, file)| (file.path().clone(), ix))
+                .collect();
+            let chain = (list == FileList::Commit).then(|| self.commit_chain.clone());
+            let probes = pin.clone();
+            let diff = diff.render_header_prefix(move |file, _, _| {
+                let Some(&ix) = index.get(file.path()) else {
+                    return div().absolute().into_any_element();
+                };
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w_0()
+                    .child(crate::sticky::DiffPin::probe(&probes, ix))
+                    .children(
+                        chain
+                            .as_ref()
+                            .filter(|_| ix == 0)
+                            .map(commit_pane::ScrollChain::header_probe),
+                    )
+                    .into_any_element()
+            });
+            let header =
+                pinned_file.and_then(|file| self.render_pinned_diff_header(list, file, cx));
+            // Inside the diff's frame, over its rows.
+            let pinned = div()
+                .absolute()
+                .top_0()
+                .left(gpui_kit::px(1.))
+                .right(gpui_kit::px(1.))
+                .child(crate::sticky::DiffPin::pinned(&pin, pinned_file, header));
+            (
+                self.with_review_cards(diff, list, cx).into_any_element(),
+                Some(pinned),
+            )
         };
+        let line_diff = pinned.is_some();
+        let keys_pin = pin.clone();
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
+            .when(line_diff, |body| {
+                body.child(crate::sticky::DiffPin::reset(&pin))
+            })
             .child(content)
+            .children(pinned)
             .when(list == FileList::Commit, |body| {
                 body.child(commit_pane::ScrollChain::diff_top_probe(&self.commit_chain))
+            })
+            // Keys move the diff (arrows, pages, Home, End, a selection
+            // grown): the pinned header waits for a header in sight.
+            .when(line_diff, |body| {
+                body.capture_key_down(move |event, _, _| {
+                    let key = event.keystroke.key.as_str();
+                    if matches!(key, "up" | "down" | "pageup" | "pagedown" | "home" | "end") {
+                        keys_pin.forget();
+                    }
+                })
             })
             .context_menu(move |menu, _, cx| {
                 let Some(owner) = owner.upgrade() else {
@@ -5502,7 +5578,8 @@ impl SuperGitApp {
             let review = if self.review_shown() { REVIEW_MIN } else { 0. };
             chat + review + RAIL_WIDTH
         };
-        let max = (window.viewport_size().width.as_f32() - rest).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        let max =
+            (zoom::units(window.viewport_size().width) - rest).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         div()
             .flex_1()
             .min_h_0()
@@ -5702,6 +5779,10 @@ impl Render for SuperGitApp {
             .on_action(cx.listener(Self::toggle_history))
             .on_action(cx.listener(Self::toggle_files_panel))
             .on_action(cx.listener(Self::copy_table_selection))
+            .on_action(cx.listener(Self::toggle_blame))
+            .on_action(cx.listener(Self::toggle_file_versions))
+            .on_action(cx.listener(Self::older_file_version))
+            .on_action(cx.listener(Self::newer_file_version))
             .on_action(cx.listener(Self::toggle_radio))
             .on_action(cx.listener(Self::radio_play_pause))
             .on_action(cx.listener(Self::radio_next))
@@ -5914,9 +5995,14 @@ fn square_button(id: impl Into<ElementId>, icon: IconName) -> Button {
         .flex_none()
 }
 
-/// The window buttons' place (macOS): centred in the 48px header row.
+/// The window buttons' place (macOS): centred in the header row, which
+/// grows with the zoom while the buttons (AppKit's) keep their size.
 pub(crate) fn window_buttons_home() -> Point<Pixels> {
-    point(px(12.), px(17.))
+    const BUTTON: f32 = 14.;
+    point(
+        gpui_kit::px(12.),
+        (px(RAIL_WIDTH) - gpui_kit::px(BUTTON)) / 2.,
+    )
 }
 
 /// Where a rail's labels open: away from the window's edge it hugs.
@@ -5958,7 +6044,9 @@ fn rail_label(
                 .map(|label| match side {
                     LabelSide::Left => label.pr_1p5(),
                     LabelSide::Right => label.pl_1p5(),
-                    LabelSide::RightPastWindowButtons => label.pl(px(WINDOW_BUTTONS_INSET)),
+                    LabelSide::RightPastWindowButtons => {
+                        label.pl(gpui_kit::px(WINDOW_BUTTONS_INSET))
+                    }
                 })
                 .child(
                     div()

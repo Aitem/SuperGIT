@@ -8,6 +8,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+use crate::zoom::px;
 use sg_git::{Inline, SubmoduleChange};
 
 /// Commits listed in a card; the rest are counted.

@@ -15,6 +15,8 @@ use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+use crate::zoom::px;
 use sg_agents::Provider;
 use sg_agents::chat::Status;
 use sg_terminal::{BlockedOn, ProgramState, Spawn};

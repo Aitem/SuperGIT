@@ -20,6 +20,7 @@ use gpui_kit::*;
 use super::{LayoutPanel, SuperGitApp, ToggleTerminal, elastic};
 use crate::MOD;
 use crate::terminal::{TerminalEvent, TerminalView};
+use crate::zoom::{self, px};
 
 /// The review keeps at least this height above the panel.
 const REVIEW_MIN: f32 = 200.;
@@ -202,7 +203,7 @@ impl SuperGitApp {
             return review;
         }
         let view = self.ensure_shell(&path, window, cx);
-        let max = (window.viewport_size().height.as_f32() - CHROME - REVIEW_MIN).max(PANEL_MIN);
+        let max = (zoom::units(window.viewport_size().height) - CHROME - REVIEW_MIN).max(PANEL_MIN);
         let height = self.repository_view().terminal_height.min(max);
         let panel = self.render_terminal_panel(&path, view, cx);
         v_flex()

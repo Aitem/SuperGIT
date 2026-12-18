@@ -127,6 +127,8 @@ pub struct DifftView {
     /// Results by input fingerprint: a refresh compares only what changed.
     cache: HashMap<u64, Arc<Prepared>>,
     items: Rc<Vec<Item>>,
+    /// Each file's header among `items`, in file order.
+    headers: Rc<Vec<usize>>,
     collapsed: HashSet<String>,
     /// Revealed row ranges per path.
     expanded: HashMap<String, Vec<Range<usize>>>,
@@ -180,6 +182,7 @@ impl DifftView {
             files: Rc::default(),
             cache: HashMap::new(),
             items: Rc::default(),
+            headers: Rc::default(),
             collapsed: HashSet::new(),
             expanded: HashMap::new(),
             mode,
@@ -327,6 +330,17 @@ impl DifftView {
         self.rebuild(reset);
     }
 
+    /// Scrolls to file `file`'s header.
+    fn scroll_to_header(&mut self, file: usize, cx: &mut Context<Self>) {
+        if let Some(&item_ix) = self.headers.get(file) {
+            self.list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
     fn toggle_file(&mut self, file: usize, cx: &mut Context<Self>) {
         let Some(prepared) = self.files.get(file) else {
             return;
@@ -410,6 +424,13 @@ impl DifftView {
             }
         }
         let old_count = self.items.len();
+        self.headers = Rc::new(
+            items
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, item)| matches!(item, Item::Header(_)).then_some(ix))
+                .collect(),
+        );
         self.items = Rc::new(items);
         if reset {
             self.list.reset(self.items.len());
@@ -614,6 +635,49 @@ impl Render for DifftView {
             selected: selected.filter(|_| self.selection_contents == self.contents),
             geometry: self.geometry.clone(),
         });
+        // The file at the top keeps its header in sight, pushed up by the
+        // next one as it arrives.
+        let pinned = pinned_file(&self.list, &self.headers);
+        let pinned_header = pinned.map(|(file, shift)| {
+            let view = cx.entity().downgrade();
+            div().absolute().inset_0().overflow_hidden().child(
+                div()
+                    .id("difft-pinned")
+                    // Clicks are its own, not the rows' under it; the
+                    // wheel still scrolls the list.
+                    .block_mouse_except_scroll()
+                    .absolute()
+                    // Its upper line on the frame's, out of the clip.
+                    .top(shift - px(1.))
+                    .left_0()
+                    .right_0()
+                    .bg(theme.background)
+                    .cursor_pointer()
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Back to this file's first line")
+                            .build(window, cx)
+                    })
+                    .tooltip_show_delay(crate::TOOLTIP_DELAY)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |view, cx| view.scroll_to_header(file, cx));
+                    })
+                    .child(render_header(file, &presentation, true, cx)),
+            )
+        });
+        let keep_up = {
+            let list = self.list.clone();
+            let headers = self.headers.clone();
+            canvas(
+                move |_, window, _| {
+                    if pinned_file(&list, &headers) != pinned {
+                        window.request_animation_frame();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_0()
+        };
         let rows = list(self.list.clone(), move |ix, window, cx| {
             render_item(ix, &presentation, window, cx)
         })
@@ -643,6 +707,8 @@ impl Render for DifftView {
             .when(!wrap, |el| {
                 el.child(ScrollableMask::new(Axis::Horizontal, &self.horizontal).id("difft-wheel"))
             })
+            .children(pinned_header)
+            .child(keep_up)
             .child(
                 div()
                     .absolute()
@@ -700,7 +766,7 @@ fn render_item(ix: usize, p: &Presentation, _window: &mut Window, cx: &mut App) 
         return div().into_any_element();
     };
     match item {
-        Item::Header(file) => render_header(*file, p, cx),
+        Item::Header(file) => render_header(*file, p, false, cx),
         Item::Note(text) => div()
             .w_full()
             .px_3()
@@ -770,7 +836,34 @@ enum Side {
     New,
 }
 
-fn render_header(file: usize, p: &Presentation, cx: &App) -> AnyElement {
+/// The file whose rows are at the list's top while its header is above
+/// them, and how far up the next file's header pushes the pinned copy:
+/// from the list's scroll and the heights it measured.
+fn pinned_file(list: &ListState, headers: &[usize]) -> Option<(usize, Pixels)> {
+    let top = list.logical_scroll_top();
+    let file = headers
+        .partition_point(|header| *header <= top.item_ix)
+        .checked_sub(1)?;
+    if headers[file] == top.item_ix && top.offset_in_item <= Pixels::ZERO {
+        return None;
+    }
+    let edge = list.viewport_bounds().top();
+    let next = headers
+        .get(file + 1)
+        .and_then(|next| list.bounds_for_item(*next));
+    let Some(next) = next else {
+        return Some((file, Pixels::ZERO));
+    };
+    // The copy is as tall as the next header, a line above and below;
+    // drawn a pixel above the edge, its lower line lies on that header's
+    // upper one.
+    let shift = (next.top() - edge - next.size.height + px(2.)).min(Pixels::ZERO);
+    (shift > -next.size.height).then_some((file, shift))
+}
+
+/// A file's header row; `pinned`: the copy at the list's top
+/// (`pinned_file`), with a line above whatever the file.
+fn render_header(file: usize, p: &Presentation, pinned: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let structural = &p.files[file].file;
     let collapsed = p.collapsed.contains(&structural.path);
@@ -787,34 +880,56 @@ fn render_header(file: usize, p: &Presentation, cx: &App) -> AnyElement {
     let view = p.view.clone();
     let counted = matches!(structural.outcome, Outcome::Changed);
     h_flex()
-        .id(("difft-header", file))
+        .id((
+            if pinned {
+                "difft-pinned-header"
+            } else {
+                "difft-header"
+            },
+            file,
+        ))
         .w_full()
         .min_w_0()
         .pl_1()
         .pr_3()
         .py_1()
         .gap_2()
-        .when(file > 0, |el| el.border_t_1())
+        .when(file > 0 || pinned, |el| el.border_t_1())
         .border_b_1()
         .border_color(theme.border)
         .bg(theme.muted.opacity(0.2))
         .child(
-            Button::new(("difft-collapse", file))
-                .ghost()
-                .xsmall()
-                .icon(if collapsed {
-                    IconName::ChevronRight
+            Button::new((
+                if pinned {
+                    "difft-pinned-collapse"
                 } else {
-                    IconName::ChevronDown
-                })
-                .tooltip(if collapsed {
-                    "Show this file's changes"
-                } else {
-                    "Fold this file's changes away"
-                })
-                .on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |view, cx| view.toggle_file(file, cx));
-                }),
+                    "difft-collapse"
+                },
+                file,
+            ))
+            .ghost()
+            .xsmall()
+            .icon(if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            })
+            .tooltip(if collapsed {
+                "Show this file's changes"
+            } else {
+                "Fold this file's changes away"
+            })
+            .on_click(move |_, _, cx| {
+                // Folded from the pinned copy, the file's header goes
+                // to the top, the next file under it.
+                cx.stop_propagation();
+                let _ = view.update(cx, |view, cx| {
+                    view.toggle_file(file, cx);
+                    if pinned {
+                        view.scroll_to_header(file, cx);
+                    }
+                });
+            }),
         )
         .child(
             div()
