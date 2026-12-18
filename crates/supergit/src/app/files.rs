@@ -17,10 +17,13 @@
 //! scroll). Per worktree, the open folders and the shown file are saved
 //! (`WorktreeView::browser_dirs`, `browser_file`).
 //!
+//! A file reference clicked in a conversation's answer opens here
+//! (`open_file_link`, found by `file_links::resolve`), its lines selected.
 //! In a repository the file's bar also offers blame (who last changed each
 //! line, in a column beside the code) and its versions, stepped through
 //! like Emacs' git-timemachine (`files/versions.rs`).
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,6 +34,7 @@ use sg_git::{FileKind, WorktreeFile};
 
 use super::tree_menus::{copy_item, item};
 use super::*;
+use crate::file_links::{self, Lines};
 use crate::file_tree::Tree;
 
 mod csv;
@@ -47,6 +51,8 @@ const BINARY_PROBE: usize = 8000;
 /// Worktrees whose last listing is kept besides the shown one: switching
 /// back to them shows their tree at once (then lists again).
 const CACHED_LISTINGS: usize = 6;
+/// Rows of code kept above the lines a link names.
+const LINES_ABOVE_LINK: usize = 4;
 
 actions!(
     supergit,
@@ -144,6 +150,13 @@ struct Read {
     content: Content,
 }
 
+/// Lines a link named in a file, selected once the editor holds it.
+struct Goto {
+    worktree: PathBuf,
+    path: String,
+    lines: Lines,
+}
+
 /// The file shown under the tree.
 struct Shown {
     worktree: PathBuf,
@@ -181,6 +194,10 @@ pub(super) struct Browser {
     read_task: Option<Task<()>>,
     /// The code of the shown file, read-only.
     editor: Entity<EditorState>,
+    /// Lines to select in the shown file once it is in the editor.
+    goto: Option<Goto>,
+    /// A search for the tree to start (a link several files answer to).
+    query: Option<String>,
     /// What the editor holds: the read it was filled from.
     in_editor: Option<ReadKey>,
     /// Markdown and CSV show as their source rather than rendered.
@@ -266,6 +283,8 @@ impl Browser {
             shown: None,
             read_task: None,
             editor,
+            goto: None,
+            query: None,
             in_editor: None,
             source: false,
             table: None,
@@ -298,6 +317,8 @@ impl Browser {
         self.shown = None;
         self.read_task = None;
         self.in_editor = None;
+        self.goto = None;
+        self.query = None;
         self.table = None;
         self.blame = None;
         self.versions = None;
@@ -394,6 +415,10 @@ impl SuperGitApp {
             .as_ref()
             .is_some_and(|shown| shown.worktree == worktree && shown.path == path);
         if !same {
+            browser.goto = browser
+                .goto
+                .take()
+                .filter(|goto| goto.worktree == worktree && goto.path == path);
             browser.shown = Some(Shown {
                 worktree,
                 path,
@@ -570,6 +595,112 @@ impl SuperGitApp {
         });
     }
 
+    /// A file reference clicked in a conversation of `worktree` (its agent
+    /// in `cwd`): finds the file off the main thread, then shows it and
+    /// the lines it names; several files of that name: the tree searches
+    /// for it; none: a message says so.
+    pub(super) fn open_file_link(
+        &mut self,
+        worktree: PathBuf,
+        cwd: PathBuf,
+        target: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(reference) = file_links::Reference::parse(target) else {
+            return;
+        };
+        let folder = self.folder.is_some();
+        cx.spawn(async move |this, cx| {
+            let root = worktree.clone();
+            let resolved = cx
+                .background_executor()
+                .spawn(async move {
+                    file_links::resolve(&reference, &cwd, &root, || {
+                        // Ignored folders stay closed: links name the
+                        // files Git tracks or would.
+                        let closed = BTreeSet::new();
+                        let listing = if folder {
+                            sg_git::list_folder_files(&root, &closed)
+                        } else {
+                            sg_git::list_files(&root, &closed)
+                        };
+                        listing
+                            .map(|listing| {
+                                listing
+                                    .files
+                                    .into_iter()
+                                    .filter(|file| {
+                                        matches!(file.kind, FileKind::Tracked | FileKind::Untracked)
+                                    })
+                                    .map(|file| file.path)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // The user went elsewhere meanwhile.
+                if this.selected.as_ref() != Some(&worktree) {
+                    return;
+                }
+                match resolved {
+                    file_links::Resolved::File { path, lines } => this.show_file(path, lines, cx),
+                    file_links::Resolved::Several { query } => this.search_files(query, cx),
+                    file_links::Resolved::Missing {
+                        path,
+                        outside: true,
+                    } => this.flash(format!("{path} is not in this worktree"), true, cx),
+                    file_links::Resolved::Missing { path, .. } => {
+                        this.flash(format!("No file {path} in this worktree"), true, cx)
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows `path` of the selected worktree in the Files plugin, its
+    /// folders open, with `lines` selected once it is in the editor
+    /// (Markdown and CSV then show as source: lines are the source's).
+    fn show_file(&mut self, path: String, lines: Option<Lines>, cx: &mut Context<Self>) {
+        let Some(worktree) = self.selected.clone() else {
+            return;
+        };
+        if lines.is_some() && Preview::of(&path).is_some() {
+            self.browser.source = true;
+        }
+        self.browser.goto = lines.map(|lines| Goto {
+            worktree: worktree.clone(),
+            path: path.clone(),
+            lines,
+        });
+        self.browser.rows = None;
+        self.browser.reveal = true;
+        let Some(view) = self.repository_view_mut() else {
+            return;
+        };
+        let view = view.worktrees.entry(worktree).or_default();
+        open_folders_of(&mut view.browser_dirs, &path);
+        view.browser_file = Some(path);
+        self.queue_persist(cx);
+        self.set_tab(ReviewTab::Files, cx);
+        self.ensure_files(cx);
+        cx.notify();
+    }
+
+    /// Several files answer to a link: the tree searches for them.
+    fn search_files(&mut self, query: String, cx: &mut Context<Self>) {
+        self.browser.query = Some(query);
+        if let Some(view) = self.repository_view_mut() {
+            view.files_tree_open = true;
+        }
+        self.queue_persist(cx);
+        self.set_tab(ReviewTab::Files, cx);
+        self.ensure_files(cx);
+        cx.notify();
+    }
+
     fn close_file(&mut self, cx: &mut Context<Self>) {
         self.update_browser_view(cx, |view| view.browser_file = None);
     }
@@ -698,6 +829,11 @@ impl SuperGitApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_files(cx);
+        if let Some(query) = self.browser.query.take() {
+            self.browser
+                .search
+                .update(cx, |search, cx| search.set_value(query, window, cx));
+        }
         self.ensure_versions(info, cx);
         let tree_open = self.repository_view().files_tree_open;
         let file_width = if tree_open {
@@ -1197,6 +1333,7 @@ impl SuperGitApp {
                 Content::Text { text, language, .. } => {
                     let wrap = self.browser.wrap && !blame;
                     self.fill_editor(&path, id.clone(), text, *language, wrap, window, cx);
+                    self.select_linked_lines(&path, text, window, cx);
                     let code = Editor::new(&self.browser.editor)
                         // The theme's code size, zoomed as the rest.
                         .text_size(px(cx.theme().mono_font_size.as_f32()))
@@ -1290,6 +1427,50 @@ impl SuperGitApp {
         self.browser.in_editor = Some(key);
     }
 
+    /// Selects the lines a link named, now that the editor holds its file,
+    /// the first a few rows under the top (by the editor's line height:
+    /// known once it has laid text out, else on the next frame). The
+    /// editor takes the focus: the selection shows, `MOD-c` copies it.
+    fn select_linked_lines(
+        &mut self,
+        path: &str,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let browser = &mut self.browser;
+        let Some(shown) = &browser.shown else {
+            return;
+        };
+        if !browser
+            .goto
+            .as_ref()
+            .is_some_and(|goto| goto.worktree == shown.worktree && goto.path == path)
+        {
+            return;
+        }
+        let Some(line_height) = browser.editor.read(cx).line_height() else {
+            window.request_animation_frame();
+            return;
+        };
+        let Some(goto) = browser.goto.take() else {
+            return;
+        };
+        let (row, range) = line_range(text, goto.lines);
+        let wrap = browser.editor_wrap;
+        browser.editor.update(cx, |state, cx| {
+            // The caret at the first line: the editor scrolls to it.
+            state.set_selected_range_with_direction(range, true, cx);
+            // A selection shows only in a focused editor.
+            state.focus(window, cx);
+            // Without wrapping a row is a line: a few above it show too.
+            if !wrap {
+                let top = row.saturating_sub(LINES_ABOVE_LINK) as f32;
+                state.set_scroll_offset(point(px(0.), -(line_height * top)), cx);
+            }
+        });
+    }
+
     /// `SUPERGIT_DEBUG_FILE=<path>` (screenshot builds): shows that file of
     /// the worktree once, its folders open.
     #[cfg(feature = "screenshot")]
@@ -1308,16 +1489,39 @@ impl SuperGitApp {
             return;
         };
         let view = view.worktrees.entry(worktree.to_path_buf()).or_default();
-        let mut dir = path.as_str();
-        while let Some((parent, _)) = dir.rsplit_once('/') {
-            view.browser_dirs.insert(parent.to_string());
-            dir = parent;
-        }
+        open_folders_of(&mut view.browser_dirs, &path);
         view.browser_file = Some(path.clone());
         self.browser.rows = None;
         self.debug_history_once(worktree, path);
         cx.notify();
     }
+}
+
+/// Opens the folders holding `path` in the tree.
+fn open_folders_of(open: &mut BTreeSet<String>, path: &str) {
+    let mut dir = path;
+    while let Some((parent, _)) = dir.rsplit_once('/') {
+        open.insert(parent.to_string());
+        dir = parent;
+    }
+}
+
+/// The row (0-based) of `lines`' first line in `text` and the bytes from
+/// its start to the end of the last one, line break excluded. Lines past
+/// the end: the last line.
+fn line_range(text: &str, lines: Lines) -> (usize, Range<usize>) {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        spans.push(at..at + line.trim_end_matches(['\n', '\r']).len());
+        at += line.len();
+    }
+    let Some(last_row) = spans.len().checked_sub(1) else {
+        return (0, 0..0);
+    };
+    let row = |line: u32| (line as usize).saturating_sub(1).min(last_row);
+    let (first, last) = (row(lines.first), row(lines.last));
+    (first, spans[first].start..spans[last].end)
 }
 
 /// A folder's row: chevron, folder, name, and a dot when it holds changes
@@ -1618,7 +1822,9 @@ mod tests {
 
     use gpui_kit::{ImageSource, Resource, SharedUri};
 
-    use super::{Content, Ignore, Listing, format_size, markdown_image, read_file};
+    use super::{
+        Content, Ignore, Lines, Listing, format_size, line_range, markdown_image, read_file,
+    };
     use crate::file_tree::Tree;
     use sg_git::{FileKind, WorktreeFile};
 
@@ -1691,6 +1897,17 @@ mod tests {
         ));
         let remote = markdown_image(base, &SharedUri::from("https://example.com/a.png"));
         assert!(matches!(remote, ImageSource::Resource(Resource::Uri(_))));
+    }
+
+    #[test]
+    fn linked_lines_select_whole_lines() {
+        let lines = |first, last| Lines { first, last };
+        let text = "one\ntwo\r\nthree\n";
+        assert_eq!(line_range(text, lines(1, 1)), (0, 0..3));
+        assert_eq!(line_range(text, lines(2, 3)), (1, 4..14));
+        // Past the end: the last line.
+        assert_eq!(line_range(text, lines(9, 12)), (2, 9..14));
+        assert_eq!(line_range("", lines(3, 3)), (0, 0..0));
     }
 
     #[test]

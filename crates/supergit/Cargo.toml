@@ -26,6 +26,9 @@ sg_claude.workspace = true
 sg_codex.workspace = true
 sg_terminal.workspace = true
 sg_radio.workspace = true
+# Finds the code spans of an agent's answer that name files (`file_links.rs`);
+# the version gpui-kit's TextView parses Markdown with.
+markdown = "1.0.0"
 # Release tags against the running version (update checks).
 semver = "1"
 # Downloaded updates against the release's SHA256SUMS.

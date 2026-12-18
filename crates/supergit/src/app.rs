@@ -2578,6 +2578,11 @@ impl SuperGitApp {
         .detach();
         cx.subscribe(chat, |this, _, event: &ChatEvent, cx| match event {
             ChatEvent::PickedView(view) => this.remember_agent_view(*view, cx),
+            ChatEvent::OpenFile {
+                worktree,
+                cwd,
+                target,
+            } => this.open_file_link(worktree.clone(), cwd.clone(), target, cx),
         })
         .detach();
     }
