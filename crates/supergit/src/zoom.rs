@@ -113,6 +113,21 @@ pub fn apply(cx: &mut App) {
     if cx.theme().font_size != size {
         Theme::update(cx, |theme| theme.font_size = size);
     }
+    zoom_code_blocks(cx);
+}
+
+/// Markdown's code blocks (the chat's answers, PR and issue bodies, the
+/// Files plugin's Markdown) take their text size in points, not rems, from
+/// gpui-base's theme (`mono_md`), which every theme change rebuilds from
+/// gpui-kit's unzoomed `mono_font_size`: scale it after each.
+fn zoom_code_blocks(cx: &mut App) {
+    let size = cx.theme().mono_font_size * factor();
+    let now = cx
+        .try_global::<base::Theme>()
+        .map(|theme| theme.tokens.typography.mono_md.size);
+    if now != Some(size) {
+        base::Theme::global_mut(cx).tokens.typography.mono_md.size = size;
+    }
 }
 
 /// Zoom to `zoom`, redraw every window and save it.

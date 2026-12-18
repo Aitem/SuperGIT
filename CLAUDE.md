@@ -545,7 +545,9 @@ never commit, push or create worktrees there without asking.
   (`MOD-0`, `MOD-+`, `MOD--`; inside a terminal those keys size its
   text instead), saved as `settings.json` `zoom`. GPUI has no window
   zoom: the theme's `font_size` (the rem) scales gpui-kit's components
-  and all rem-sized text, and the app's own lengths are layout units
+  and all rem-sized text (Markdown's code blocks size in points from
+  gpui-base's theme `mono_md`: `zoom::apply` scales that after every
+  theme change), and the app's own lengths are layout units
   through `crate::zoom::px`, imported over `gpui_kit::px` in `app.rs`,
   `chat.rs` and a few modules beside them (submodules inherit it).
   Lengths the window measures (viewport, split panel sizes) come back
