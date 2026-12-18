@@ -587,6 +587,14 @@ never commit, push or create worktrees there without asking.
   scroll; a listing that took long waits twenty times as long, `list_took`); open folders and the shown file are saved per worktree
   (`WorktreeView::browser_dirs`, `browser_file`). Over 2 MB, binary
   (a NUL in the first 8000 bytes) and submodules show a note instead.
+  File references in a chat's answers open here (`file_links.rs`): once
+  an answer is written, its code spans that look like files
+  (`src/app.rs:42`, `app.rs`) become links; a click on a link without a
+  web scheme finds the file off the main thread (from the agent's cwd,
+  the worktree's top, else the one listed file whose path ends so;
+  several: the tree searches for it; none: a message) and selects its
+  `:42` / `#L42-L51` lines (Markdown and CSV then show as source).
+  `file:` links and paths never reach the system's opener.
 - **Pull requests and Issues plugins** (`app/pulls.rs`, `app/issues.rs`): a list
   (search bar, then "This worktree · n" / "All · n") whose row opens the
   item in the list's place, the panel's full width (`app/drill.rs`): the

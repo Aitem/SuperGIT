@@ -8,6 +8,7 @@ mod chat;
 mod contrast;
 mod difft_view;
 mod dump;
+mod file_links;
 mod file_tree;
 mod graph;
 mod icons;

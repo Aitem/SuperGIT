@@ -130,6 +130,39 @@ fn placeholder(provider: Provider) -> String {
     format!("Ask {}…", provider.label())
 }
 
+/// A click on a link in an answer: a web page or a mail opens as the system
+/// opens them; anything else names a file of the worktree, for the Files
+/// plugin (`ChatEvent::OpenFile`), never handed to the system's opener.
+/// Primary clicks only, as `TextView` itself does.
+fn link_clicked(
+    chat: &WeakEntity<ChatSession>,
+    url: &SharedString,
+    event: &ClickEvent,
+    cx: &mut App,
+) {
+    let primary = match event {
+        ClickEvent::Mouse(click) => {
+            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+        }
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(tap) => !tap.long_press,
+    };
+    if !primary {
+        return;
+    }
+    if crate::file_links::is_web_link(url) {
+        cx.open_url(url);
+        return;
+    }
+    let _ = chat.update(cx, |chat, cx| {
+        cx.emit(ChatEvent::OpenFile {
+            worktree: chat.worktree.clone(),
+            cwd: chat.cwd.clone(),
+            target: url.to_string(),
+        })
+    });
+}
+
 /// Where Claude Code keeps the transcript of session `id` started in `cwd`.
 fn claude_transcript(cwd: &std::path::Path, id: &str) -> Option<PathBuf> {
     Some(sg_agents::project_dir(cwd)?.join(format!("{id}.jsonl")))
@@ -140,6 +173,15 @@ pub enum ChatEvent {
     /// `Chat | Terminal` picked for a new conversation: the default from now
     /// on, as if picked in Settings.
     PickedView(crate::settings::AgentView),
+    /// A file reference clicked in an answer (`file_links`): show the file
+    /// in the Files plugin.
+    OpenFile {
+        worktree: PathBuf,
+        /// Where the agent works: relative paths start there.
+        cwd: PathBuf,
+        /// The link's target as written (`src/app.rs:42`, `app.rs#L3`).
+        target: String,
+    },
 }
 
 impl EventEmitter<ChatEvent> for ChatSession {}
@@ -171,6 +213,9 @@ pub struct ChatSession {
     diffs: HashMap<String, (Entity<DiffState>, usize)>,
     question_forms: HashMap<String, Vec<questions::AnswerDraft>>,
     expanded: HashSet<usize>,
+    /// Answers as shown, by item: their text, and that text with its code
+    /// spans that name files made links (`file_links`).
+    linked: HashMap<usize, (SharedString, SharedString)>,
     /// Runs of tool calls the user unfolded, by their first item.
     runs: timeline::Runs,
     open_runs: HashSet<usize>,
@@ -472,6 +517,7 @@ impl ChatSession {
             diffs: HashMap::new(),
             question_forms: HashMap::new(),
             expanded: HashSet::new(),
+            linked: HashMap::new(),
             runs: Default::default(),
             open_runs: HashSet::new(),
             sticky_prompt: false,
@@ -1486,6 +1532,13 @@ impl ChatSession {
                 // Only the answer carries its time, not every remark on the
                 // way to it.
                 let closes = !streaming && timeline::closes_turn(&self.convo.items, ix, busy);
+                // Its file references are links once it is written.
+                let text = if streaming {
+                    text.into()
+                } else {
+                    self.linked_answer(ix, text)
+                };
+                let chat = cx.weak_entity();
                 v_flex()
                     .min_w_0()
                     .gap_1()
@@ -1495,6 +1548,9 @@ impl ChatSession {
                             .selectable(true)
                             // Words appear as they are written.
                             .stream_fade(streaming)
+                            .on_link_click(move |url, event, _, cx| {
+                                link_clicked(&chat, url, event, cx)
+                            })
                             .code_block_actions(|block, _, _| {
                                 Clipboard::new("copy").value(block.code()).xsmall()
                             }),
@@ -1563,6 +1619,21 @@ impl ChatSession {
             .child(look::gutter(first, last, top, mark, &theme))
             .child(div().flex_1().min_w_0().pt(top).pb(bottom).child(body))
             .into_any_element()
+    }
+
+    /// A written answer as shown: its code spans that name files are links
+    /// to them (`file_links::link_code_spans`), worked out once per text.
+    fn linked_answer(&mut self, ix: usize, text: String) -> SharedString {
+        if let Some((source, shown)) = self.linked.get(&ix)
+            && source.as_ref() == text
+        {
+            return shown.clone();
+        }
+        let source = SharedString::from(text);
+        let shown = crate::file_links::link_code_spans(&source, &self.worktree)
+            .map_or_else(|| source.clone(), SharedString::from);
+        self.linked.insert(ix, (source, shown.clone()));
+        shown
     }
 
     /// A user turn: a card across the chat, its time under it. A long one (a
