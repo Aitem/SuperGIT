@@ -223,3 +223,15 @@ fn ask_user_question_round_trip_with_real_claude() {
     process.kill();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The account and its plan's limits (`initialize` + `get_usage`): no model
+/// call, costs nothing.
+#[test]
+#[ignore]
+fn reads_the_limits_with_real_claude() {
+    let started = std::time::Instant::now();
+    let limits = sg_claude::limits::read(None, std::time::Duration::from_secs(20))
+        .expect("claude says its limits");
+    println!("{limits:#?} in {:?}", started.elapsed());
+    assert!(limits.email.is_some(), "signed in with an account");
+}

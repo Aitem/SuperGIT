@@ -92,3 +92,14 @@ fn answers_a_turn() {
         })
     ));
 }
+
+/// The account and its plan's limits (`account/read` +
+/// `account/rateLimits/read`): no agent starts, costs nothing.
+#[test]
+#[ignore]
+fn reads_the_limits() {
+    let started = Instant::now();
+    let limits = sg_codex::limits::read(None).unwrap();
+    println!("{limits:#?} in {:?}", started.elapsed());
+    assert!(!limits.windows.is_empty(), "a plan with limits");
+}

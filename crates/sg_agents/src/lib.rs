@@ -5,6 +5,7 @@
 //! - [`chat`]: the conversation model every adapter folds its events into.
 //! - [`digest`]: what the latest turn came to, for notifications.
 //! - [`process`]: what the UI needs from a running agent.
+//! - [`limits`]: the signed-in account and its plan's usage limits.
 //! - Claude Code session discovery (this module), read from the transcripts
 //!   Claude Code already writes to `~/.claude/projects/<encoded
 //!   cwd>/<session-id>.jsonl`. Codex discovery lives in `sg_codex`. Nothing in
@@ -15,6 +16,7 @@
 
 pub mod chat;
 pub mod digest;
+pub mod limits;
 pub mod process;
 
 use std::collections::HashMap;
