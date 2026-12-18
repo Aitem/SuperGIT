@@ -31,7 +31,7 @@ pub enum CommitAgent {
 impl CommitAgent {
     /// From the `Co-authored-by` trailer values: `Claude Opus …`, or Codex
     /// by name or by OpenAI.
-    fn from_trailers(trailers: &str) -> Option<Self> {
+    pub(crate) fn from_trailers(trailers: &str) -> Option<Self> {
         let trailers = trailers.to_ascii_lowercase();
         if trailers.contains("claude") {
             Some(Self::Claude)
@@ -114,8 +114,8 @@ impl Commit {
     }
 }
 
-const FIELD: char = '\u{1f}';
-const RECORD: char = '\u{1e}';
+pub(crate) const FIELD: char = '\u{1f}';
+pub(crate) const RECORD: char = '\u{1e}';
 
 /// What the History tab shows: HEAD plus every local branch, remote branch
 /// and tag, newest first, so other branches and the base are visible too.

@@ -1,6 +1,6 @@
 //! Right-click menus of the sidebar tree, one per kind of row: a repository
 //! (its row is also its main checkout's), a linked worktree, a group of
-//! worktrees, a conversation. What comparable tools offer there, fitted to SuperGIT:
+//! worktrees and conversations, a conversation. What comparable tools offer there, fitted to SuperGIT:
 //! start something new first, then open and copy, then the lasting changes,
 //! the destructive one last. Rows of a project that is not open get only
 //! what needs no open project (open, reveal, copy).
@@ -24,19 +24,21 @@ pub(super) struct WorktreeTarget {
     pub groups: Option<GroupChoice>,
 }
 
-/// Move to Group in a worktree's menu: the project's groups and the one
-/// the worktree is in.
+/// Move to Group in a worktree's or a conversation's menu: the project's
+/// groups and the one it is in.
 pub(super) struct GroupChoice {
     pub root: PathBuf,
+    pub member: Member,
     pub current: Option<u64>,
     pub groups: Vec<(u64, String)>,
 }
 
 impl GroupChoice {
-    pub(super) fn of(view: &RepositoryView, root: &Path, path: &Path) -> Self {
+    pub(super) fn of(view: &RepositoryView, root: &Path, member: Member) -> Self {
         Self {
             root: root.to_path_buf(),
-            current: view.group_of(path),
+            current: view.member_group(&member),
+            member,
             groups: view
                 .groups
                 .iter()
@@ -63,6 +65,8 @@ pub(super) struct ConversationTarget {
     pub working: bool,
     /// Its project is the open one: everything applies.
     pub active: bool,
+    /// Move to Group's choices.
+    pub groups: GroupChoice,
 }
 
 type Run = dyn Fn(&mut SuperGitApp, &mut Window, &mut Context<SuperGitApp>);
@@ -157,43 +161,42 @@ fn new_conversation_items(
     menu
 }
 
-/// "Move to Group ▸": the project's groups (the worktree's own checked),
-/// a new group holding it, and out of its group.
+/// "Move to Group ▸": the project's groups (the row's own checked), a new
+/// group holding it, and out of its group.
 fn move_to_group_menu(
     menu: PopupMenu,
     owner: &WeakEntity<SuperGitApp>,
-    path: &Path,
     choice: &GroupChoice,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let owner = owner.clone();
-    let path = path.to_path_buf();
     let GroupChoice {
         root,
+        member,
         current,
         groups,
     } = choice;
-    let (root, current, groups) = (root.clone(), *current, groups.clone());
+    let (root, member, current, groups) = (root.clone(), member.clone(), *current, groups.clone());
     menu.submenu("Move to Group", window, cx, move |mut menu, _, _| {
         for (id, name) in &groups {
-            let (id, root, path) = (*id, root.clone(), path.clone());
+            let (id, root, member) = (*id, root.clone(), member.clone());
             menu = menu.item(
                 item(&owner, name.clone(), move |this, _, cx| {
-                    this.move_worktree_to_group(&root, &path, Some(id), cx)
+                    this.move_to_group(&root, &member, Some(id), cx)
                 })
                 .checked(current == Some(id)),
             );
         }
-        let (new_root, new_path) = (root.clone(), path.clone());
-        let (out_root, out_path) = (root.clone(), path.clone());
+        let (new_root, new_member) = (root.clone(), member.clone());
+        let (out_root, out_member) = (root.clone(), member.clone());
         menu.separator()
             .item(item(&owner, "New Group", move |this, window, cx| {
-                this.new_group(new_root.clone(), Some(new_path.clone()), window, cx)
+                this.new_group(new_root.clone(), Some(new_member.clone()), window, cx)
             }))
             .when(current.is_some(), |menu| {
                 menu.item(item(&owner, "Remove from Group", move |this, _, cx| {
-                    this.move_worktree_to_group(&out_root, &out_path, None, cx)
+                    this.move_to_group(&out_root, &out_member, None, cx)
                 }))
             })
     })
@@ -225,12 +228,13 @@ impl SuperGitApp {
                 menu.item(item(&owner, "New Worktree…", move |this, window, cx| {
                     this.open_new_worktree(new_root.clone(), window, cx)
                 }))
-                // At once: the group's name becomes a field, which takes
-                // the focus the menu would give back.
-                .item(item(&owner, "New Group", move |this, window, cx| {
-                    this.new_group(group_root.clone(), None, window, cx)
-                }))
-            };
+            }
+            // At once: the group's name becomes a field, which takes the
+            // focus the menu would give back. A folder's groups hold its
+            // conversations.
+            .item(item(&owner, "New Group", move |this, window, cx| {
+                this.new_group(group_root.clone(), None, window, cx)
+            }));
             let menu = match &main {
                 Some(main) if active => new_conversation_items(menu, &owner, main),
                 _ => menu,
@@ -302,7 +306,7 @@ impl SuperGitApp {
                 ))
                 .separator();
             let menu = match groups {
-                Some(choice) => move_to_group_menu(menu, &owner, path, choice, window, cx),
+                Some(choice) => move_to_group_menu(menu, &owner, choice, window, cx),
                 None => menu,
             };
             if !*active {
@@ -378,7 +382,7 @@ impl SuperGitApp {
     ) -> AnyElement {
         let owner = cx.entity().downgrade();
         let target = Rc::new(target);
-        row.context_menu(move |menu, _, _| {
+        row.context_menu(move |menu, window, cx| {
             let t = target.clone();
             let rename = t.clone();
             // At once: the menu gives the focus back on closing only when
@@ -443,14 +447,16 @@ impl SuperGitApp {
                         },
                     )
                     .disabled(t.transcript.is_none()),
-                );
+                )
+                .separator();
+            let menu = move_to_group_menu(menu, &owner, &t.groups, window, cx);
             if !t.active {
                 return menu;
             }
             // Closing stops its agent; its transcript stays where the agent
             // keeps it.
             let close = t.clone();
-            menu.separator().item(item(
+            menu.item(item(
                 &owner,
                 if t.working {
                     "Stop and Close Conversation"
@@ -579,6 +585,10 @@ impl SuperGitApp {
         if self.tree_agent.as_deref() == Some(local_id) {
             self.tree_agent = None;
         }
+        // It leaves its group too: a closed conversation has no row.
+        if let Some(view) = self.persisted.repositories.get_mut(root) {
+            view.move_to_group(&Member::conversation(worktree, local_id), None);
+        }
         self.queue_persist(cx);
         cx.notify();
     }
@@ -634,8 +644,12 @@ impl SuperGitApp {
             .filter_map(|value| value.trim().parse().ok())
             .collect();
         let (at, item) = match coords[..] {
-            [x, y] => (point(px(x), px(y)), None),
-            [x, y, mx, my] => (point(px(x), px(y)), Some(point(px(mx), px(my)))),
+            // Window points, as the mouse's: not zoomed.
+            [x, y] => (point(gpui_kit::px(x), gpui_kit::px(y)), None),
+            [x, y, mx, my] => (
+                point(gpui_kit::px(x), gpui_kit::px(y)),
+                Some(point(gpui_kit::px(mx), gpui_kit::px(my))),
+            ),
             _ => return,
         };
         // SAFETY: isolated screenshot builds only, on the main thread.

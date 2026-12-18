@@ -16,6 +16,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, Theme, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+
+use crate::zoom::px;
 use sg_agents::chat::{InputResolution, Item, ToolCall};
 
 /// Width of the timeline column left of the agent's steps.
@@ -106,8 +108,9 @@ pub(super) fn gutter(first: bool, last: bool, top: Pixels, mark: Mark, theme: &T
     let line = || {
         div()
             .absolute()
-            .left(px(x - 0.5))
-            .w(px(1.))
+            // A hairline at any zoom.
+            .left(px(x) - gpui_kit::px(0.5))
+            .w(gpui_kit::px(1.))
             .bg(theme.border)
     };
     div()

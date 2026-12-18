@@ -17,7 +17,7 @@ use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::*;
 use objc2_foundation::*;
 
-use super::super::Page;
+use super::super::{Page, VIM_MODE_NOTE};
 use super::{Event, State};
 use crate::settings::{AgentView, Appearance, DiffLayout};
 
@@ -43,12 +43,16 @@ struct Window {
     state: Option<State>,
     /// The branches' checkboxes, by tag.
     branches: Vec<String>,
+    /// The scrollback pop-up's items, in lines.
+    scrollback_choices: Vec<usize>,
 }
 
 struct Controls {
     appearance: Retained<NSSegmentedControl>,
     version: Retained<NSTextField>,
     agent_view: Retained<NSSegmentedControl>,
+    scrollback: Retained<NSPopUpButton>,
+    vim_mode: Retained<NSButton>,
     prompt: Retained<NSTextView>,
     prompt_default: Retained<NSButton>,
     prompt_none: Retained<NSButton>,
@@ -122,6 +126,25 @@ define_class!(
             {
                 send(Event::AgentView(view));
             }
+        }
+
+        #[unsafe(method(scrollbackChanged:))]
+        fn scrollback_changed(&self, sender: &NSPopUpButton) {
+            let picked = usize::try_from(sender.indexOfSelectedItem())
+                .ok()
+                .and_then(|ix| {
+                    WINDOW.with_borrow(|window| {
+                        window.as_ref()?.scrollback_choices.get(ix).copied()
+                    })
+                });
+            if let Some(lines) = picked {
+                send(Event::TerminalScrollback(lines));
+            }
+        }
+
+        #[unsafe(method(vimModeChanged:))]
+        fn vim_mode_changed(&self, sender: &NSButton) {
+            send(Event::VimMode(on(sender.state())));
         }
 
         #[unsafe(method(promptDefault:))]
@@ -379,6 +402,23 @@ pub(super) fn update(state: &State) {
             &c.agent_view,
             VIEWS.iter().position(|v| *v == state.agent_view),
         );
+        let choices = super::super::scrollback_choices(state.terminal_scrollback);
+        if choices != window.scrollback_choices {
+            c.scrollback.removeAllItems();
+            for &lines in &choices {
+                c.scrollback
+                    .addItemWithTitle(&NSString::from_str(&super::super::scrollback_label(lines)));
+            }
+            window.scrollback_choices = choices;
+        }
+        if let Some(ix) = window
+            .scrollback_choices
+            .iter()
+            .position(|&lines| lines == state.terminal_scrollback)
+        {
+            c.scrollback.selectItemAtIndex(ix as NSInteger);
+        }
+        c.vim_mode.setState(state_value(state.vim_mode));
         for (ix, popup) in c.sounds.iter().enumerate() {
             let tag = state.sounds[ix]
                 .as_deref()
@@ -546,6 +586,15 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
 
     // Agents.
     let agent_view = segmented(&["Chat", "Terminal"], sel!(agentViewChanged:), t, mtm);
+    // Its items come with the first state (`update`).
+    let scrollback =
+        NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), NSRect::ZERO, false);
+    // SAFETY: the target implements `scrollbackChanged:`, taking the sender.
+    unsafe {
+        scrollback.setTarget(Some(t));
+        scrollback.setAction(Some(sel!(scrollbackChanged:)));
+    }
+    let vim_mode = checkbox("Vim mode", sel!(vimModeChanged:), t, mtm);
     let (prompt_scroll, prompt) = text_view(COLUMN, 180., true, mtm);
     prompt.setDelegate(Some(ProtocolObject::from_ref(&*target)));
     let prompt_default = button("Default", sel!(promptDefault:), t, mtm);
@@ -564,6 +613,10 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
                     mtm,
                 ),
             ],
+            [&label("Terminal scrollback:", mtm), &scrollback],
+            [&empty(mtm), &note(super::super::SCROLLBACK_NOTE, mtm)],
+            [&label("Message box:", mtm), &vim_mode],
+            [&empty(mtm), &note(VIM_MODE_NOTE, mtm)],
             [&label("Initial prompt:", mtm), &prompt_scroll],
             [&empty(mtm), &prompt_buttons],
             [
@@ -746,6 +799,8 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
             appearance,
             version,
             agent_view,
+            scrollback,
+            vim_mode,
             prompt,
             prompt_default,
             prompt_none,
@@ -767,6 +822,7 @@ fn build(events: UnboundedSender<Event>, mtm: MainThreadMarker) -> Window {
         },
         state: None,
         branches: Vec::new(),
+        scrollback_choices: Vec::new(),
     }
 }
 

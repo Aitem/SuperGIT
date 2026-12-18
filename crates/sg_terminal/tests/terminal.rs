@@ -100,6 +100,59 @@ fn host_palette_entries_recolor_the_scrollback() {
     assert_eq!((run.fg, run.bg), (second, Some(second)));
 }
 
+/// `count` numbered lines, wide enough that a page of Ghostty's holds
+/// only a few hundred of them.
+fn feed_lines(term: &mut Terminal, count: usize) {
+    const WIDE: Size = Size {
+        cols: 200,
+        rows: 6,
+        ..SIZE
+    };
+    term.resize(WIDE).expect("a wider grid");
+    let mut out = String::new();
+    for n in 0..count {
+        out.push_str(&format!("line {n:>6} {}\r\n", "=".repeat(180)));
+    }
+    term.feed(out.as_bytes());
+}
+
+#[test]
+fn the_scrollback_keeps_what_its_limit_says() {
+    let mut term = Terminal::new(SIZE, &Colors::default()).unwrap();
+    // Ghostty's own byte limit (10 KB, about one page) must not cut
+    // history short: it kept only ~250 lines of 200 columns.
+    feed_lines(&mut term, 5_000);
+    let kept = term.screen().unwrap().scroll.total;
+    assert!(kept >= 5_000, "kept {kept} lines");
+
+    // Lowering the limit drops the oldest at once, by whole pages (a few
+    // hundred lines more or less).
+    term.set_scrollback(1_000).unwrap();
+    let kept = term.screen().unwrap().scroll.total;
+    assert!((500..2_000).contains(&kept), "kept {kept} lines");
+    feed_lines(&mut term, 5_000);
+    let kept = term.screen().unwrap().scroll.total;
+    assert!((500..2_000).contains(&kept), "kept {kept} lines");
+}
+
+#[test]
+fn compressed_history_reads_back() {
+    let mut term = Terminal::new(SIZE, &Colors::default()).unwrap();
+    feed_lines(&mut term, 3_000);
+    let before = term.activity();
+    let mut steps = 0;
+    while term.compress_step() {
+        steps += 1;
+        assert!(steps < 10_000, "compression never finishes");
+    }
+    // Compressing changes how history is stored, not what it holds.
+    assert_eq!(term.activity(), before);
+    term.scroll(-1_000_000);
+    let screen = term.screen().unwrap();
+    assert!(line_text(&screen, 0).starts_with("line      0 ==="));
+    assert!(line_text(&screen, 1).starts_with("line      1 ==="));
+}
+
 #[test]
 fn keys_follow_the_programs_keyboard_mode() {
     let mut term = Terminal::new(SIZE, &Colors::default()).unwrap();

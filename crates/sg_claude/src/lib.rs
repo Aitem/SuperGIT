@@ -12,10 +12,12 @@
 //! protocol, [`conversation`] folds events into the shared chat model
 //! (`sg_agents::chat`), [`tools`] summarizes Claude's tool calls and
 //! [`questions`] turns `AskUserQuestion` into a question form; [`summary`]
-//! asks Haiku for a sentence on what a turn did (notifications).
+//! asks Haiku for a sentence on what a turn did (notifications); [`limits`]
+//! reads the signed-in account and its plan's limits.
 #![forbid(unsafe_code)]
 
 pub mod conversation;
+pub mod limits;
 pub mod process;
 pub mod questions;
 pub mod summary;

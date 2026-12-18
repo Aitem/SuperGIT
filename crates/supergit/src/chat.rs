@@ -7,8 +7,15 @@
 
 mod composer_height;
 mod options;
+mod vim_keys;
 
-pub use composer_height::init;
+pub use vim_keys::{enabled as vim_enabled, set_enabled as set_vim_enabled};
+
+/// Load what the composers share (height, vim mode); call once at startup.
+pub fn init(cx: &mut App) {
+    composer_height::init(cx);
+    vim_keys::init(cx);
+}
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -31,6 +38,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+// Layout lengths scale with the app's zoom.
+use crate::zoom::px;
 use serde_json::Value;
 use sg_agents::Provider;
 use sg_agents::chat::{
@@ -208,6 +217,8 @@ pub struct ChatSession {
     backend: Backend,
     options: options::AgentOptions,
     input: Entity<TextareaState>,
+    /// The text box's vim state (`vim_keys`, while vim mode is on).
+    vim: crate::vim::Vim,
     composer: composer_height::ComposerSize,
     scroller: Entity<MessageScrollerState>,
     diffs: HashMap<String, (Entity<DiffState>, usize)>,
@@ -478,6 +489,7 @@ impl ChatSession {
                 cx.notify();
             }
         });
+        let vim = vim_keys::intercept(&input, cx);
         let count = convo.items.len();
         let scroller = cx.new(|cx| MessageScrollerState::new(count, cx));
         // Scrolling only redraws the chat when the sticky prompt shows or hides.
@@ -512,6 +524,7 @@ impl ChatSession {
             backend,
             options: Default::default(),
             input,
+            vim: Default::default(),
             composer: Default::default(),
             scroller,
             diffs: HashMap::new(),
@@ -527,7 +540,7 @@ impl ChatSession {
             reader: None,
             transcript_load: None,
             terminal: None,
-            _subscriptions: vec![sub, sticky],
+            _subscriptions: vec![sub, sticky, vim],
         }
     }
 
@@ -1148,6 +1161,8 @@ impl ChatSession {
         };
         if sent {
             self.clear_draft(window, cx);
+            // The next message starts as typing.
+            self.vim.reset();
         }
     }
 
@@ -2233,6 +2248,7 @@ impl ChatSession {
                 h_flex()
                     .gap_1()
                     .items_center()
+                    .children(self.render_vim_mode(cx))
                     .child(
                         // In line with the text box, as the mode's label is.
                         div()
@@ -2252,6 +2268,7 @@ impl ChatSession {
                 h_flex()
                     .gap_1()
                     .items_center()
+                    .children(self.render_vim_mode(cx))
                     .child(self.render_mode_options(cx))
                     .children(self.render_codex_collaboration(cx))
                     .child(div().flex_1())

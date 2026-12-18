@@ -115,7 +115,10 @@ gpui_kit::assets::icon_assets!(
         Files,
         TextWrap,
         Code,
-        Sheet
+        Sheet,
+        // A file's blame and versions in the Files panel.
+        UserRoundPen,
+        RotateCcwClock
     ]
 );
 
@@ -226,10 +229,14 @@ mod tests {
             IconName::TextWrap,
             IconName::Code,
             IconName::Sheet,
+            IconName::UserRoundPen,
+            IconName::RotateCcwClock,
             IconName::File,
             IconName::FileText,
             IconName::Eye,
             IconName::ExternalLink,
+            // A file or folder Git ignores, in the Files panel's tree.
+            IconName::EyeOff,
         ] {
             let path = icon.path();
             assert!(

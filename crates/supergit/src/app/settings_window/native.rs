@@ -21,6 +21,9 @@ pub(super) struct State {
     pub appearance: Appearance,
     pub version: String,
     pub agent_view: AgentView,
+    /// The terminals' scrollback, in lines.
+    pub terminal_scrollback: usize,
+    pub vim_mode: bool,
     /// The saved template (the field keeps what is typed).
     pub initial_prompt: String,
     /// The selected worktree, for the prompt's preview: its name and place.
@@ -56,6 +59,8 @@ pub(super) enum Event {
     Appearance(Appearance),
     CheckForUpdates,
     AgentView(AgentView),
+    TerminalScrollback(usize),
+    VimMode(bool),
     InitialPrompt(String),
     Sound {
         needs_you: bool,
@@ -177,6 +182,8 @@ fn snapshot(cx: &App) -> Option<State> {
         appearance: crate::appearance::current(cx),
         version: crate::updates::running_version(),
         agent_view: app.agent_view,
+        terminal_scrollback: crate::terminal::scrollback(cx),
+        vim_mode: crate::chat::vim_enabled(cx),
         initial_prompt: settings.initial_prompt().to_string(),
         prompt_place,
         sounds: [true, false].map(|needs_you| settings.sound(needs_you).map(str::to_string)),
@@ -219,6 +226,8 @@ fn handle(event: Event, cx: &mut App) {
         Event::Appearance(appearance) => crate::appearance::set(appearance, cx),
         Event::CheckForUpdates => app.update(cx, |app, cx| app.check_updates_now(cx)),
         Event::AgentView(view) => app.update(cx, |app, cx| app.set_agent_view(view, cx)),
+        Event::TerminalScrollback(lines) => crate::terminal::set_scrollback(lines, cx),
+        Event::VimMode(on) => crate::chat::set_vim_enabled(on, cx),
         Event::InitialPrompt(text) => save_prompt(&text),
         Event::Sound { needs_you, name } => set_sound(needs_you, name.as_deref()),
         Event::Banner { needs_you, on } => {

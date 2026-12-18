@@ -24,6 +24,11 @@ actions!(settings_window, [CloseSettings]);
 /// The window's key context: ⌘W and Esc close it (main.rs).
 pub(crate) const CONTEXT: &str = "Settings";
 
+/// What vim mode does, under its switch on the Agents page.
+const VIM_MODE_NOTE: &str = "Vim keys in the chat's message box: Escape goes to Normal mode \
+     (motions, operators, text objects, u, Ctrl-R, ., Visual mode), i, a or o back to \
+     typing; Enter still sends. Commands work in any keyboard layout.";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Page {
     #[default]
@@ -137,11 +142,49 @@ fn radio_tools_status(app: &SuperGitApp, cx: &App) -> String {
             ),
             _ => format!(
                 "The radio needs {}: install with `{}`, then reopen Settings or click \
-                 Check Again at the foot of the sidebar.",
+                 Check Again in the radio's player (the right rail).",
                 tools.missing().join(" and "),
                 tools.install_hint().unwrap_or_default()
             ),
         },
+    }
+}
+
+/// The terminals' scrollback sizes offered, in lines (the default among
+/// them).
+const SCROLLBACK_CHOICES: [usize; 4] = [1_000, 10_000, 100_000, 1_000_000];
+
+/// What the scrollback setting does, beside it on either page.
+const SCROLLBACK_NOTE: &str = "Lines each terminal keeps above its screen: agents' TUIs and \
+                               the terminal panel. Open terminals follow at once. Idle history \
+                               is compressed: 100,000 lines take about 10 MB.";
+
+/// The sizes to pick from: the offered ones, and the one in effect when
+/// `settings.json` holds another.
+fn scrollback_choices(current: usize) -> Vec<usize> {
+    let mut choices = SCROLLBACK_CHOICES.to_vec();
+    if !choices.contains(&current) {
+        choices.push(current);
+        choices.sort_unstable();
+    }
+    choices
+}
+
+/// "100,000 lines (default)".
+fn scrollback_label(lines: usize) -> String {
+    let digits = lines.to_string();
+    let mut grouped = String::new();
+    for (ix, digit) in digits.chars().enumerate() {
+        if ix > 0 && (digits.len() - ix).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    let unit = if lines == 1 { "line" } else { "lines" };
+    if lines == sg_terminal::DEFAULT_SCROLLBACK {
+        format!("{grouped} {unit} (default)")
+    } else {
+        format!("{grouped} {unit}")
     }
 }
 
@@ -169,4 +212,28 @@ fn set_banner(needs_you: bool, on: bool, cx: &App) -> anyhow::Result<()> {
     }
     crate::settings::save(&settings);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SCROLLBACK_CHOICES, scrollback_choices, scrollback_label};
+
+    #[test]
+    fn scrollback_choices_read_as_grouped_line_counts() {
+        assert_eq!(scrollback_label(1_000), "1,000 lines");
+        assert_eq!(scrollback_label(1_000_000), "1,000,000 lines");
+        assert_eq!(scrollback_label(250), "250 lines");
+        assert_eq!(scrollback_label(1), "1 line");
+        assert_eq!(
+            scrollback_label(sg_terminal::DEFAULT_SCROLLBACK),
+            "100,000 lines (default)"
+        );
+        assert!(SCROLLBACK_CHOICES.contains(&sg_terminal::DEFAULT_SCROLLBACK));
+        assert_eq!(scrollback_choices(10_000), SCROLLBACK_CHOICES);
+        // One set in settings.json shows in its place among them.
+        assert_eq!(
+            scrollback_choices(250_000),
+            [1_000, 10_000, 100_000, 250_000, 1_000_000]
+        );
+    }
 }

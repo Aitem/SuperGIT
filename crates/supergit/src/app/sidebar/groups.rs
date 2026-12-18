@@ -1,22 +1,26 @@
-//! Groups of worktrees in the sidebar tree ("Review pending", "In
-//! progress"): made from a project's or a worktree's menu, filled by
-//! dragging worktrees onto them or with Move to Group, folded by a click on
-//! their header, renamed in place, reordered by dragging their headers.
-//! The tree draws a project's worktrees in no group under its row, then its
-//! groups, then Completed: a completed worktree leaves its group's rows for
-//! Completed and comes back when it is active again. Saved per repository
+//! Groups of worktrees and conversations in the sidebar tree ("Review
+//! pending", "In progress"): made from a project's, a worktree's or a
+//! conversation's menu, filled by dragging rows onto them or with Move to
+//! Group, folded by a click on their header, renamed in place, reordered by
+//! dragging their headers. The tree draws a project's worktrees in no group
+//! under its row, then its groups (their conversations, then their
+//! worktrees), then Completed: a completed worktree leaves its group's rows
+//! for Completed and comes back when it is active again; a conversation in
+//! a group stays there whatever its worktree does. Saved per repository
 //! (`RepositoryView::groups`), also for projects that are not open.
 
 use super::*;
 
-/// A worktree row being dragged.
+/// A worktree's or a conversation's row being dragged.
 #[derive(Clone)]
-pub(super) struct DraggedWorktree {
+pub(super) struct DraggedMember {
     pub root: PathBuf,
-    pub path: PathBuf,
+    pub member: Member,
     /// The group it is in now: its own drops nowhere new.
     pub group: Option<u64>,
     pub name: SharedString,
+    /// A conversation's agent, whose mark its chip shows.
+    pub provider: Option<Provider>,
 }
 
 /// A group's header being dragged, to put the group elsewhere.
@@ -27,16 +31,28 @@ pub(super) struct DraggedGroup {
     pub name: SharedString,
 }
 
-/// What follows the pointer during a drag: the row's name.
+/// What follows the pointer during a drag: the row's mark (a group's
+/// header has none) and name.
 pub(super) struct DragChip {
-    icon: Option<IconName>,
+    mark: Option<ChipMark>,
     label: SharedString,
 }
 
-/// A worktree's chip: its type icon and name.
-pub(super) fn drag_chip(drag: &DraggedWorktree, cx: &mut App) -> Entity<DragChip> {
+enum ChipMark {
+    /// A worktree's.
+    Branch,
+    /// A conversation's: its agent's mark.
+    Agent(Provider),
+}
+
+/// A worktree's or a conversation's chip.
+pub(super) fn drag_chip(drag: &DraggedMember, cx: &mut App) -> Entity<DragChip> {
+    let mark = match drag.provider {
+        Some(provider) => ChipMark::Agent(provider),
+        None => ChipMark::Branch,
+    };
     cx.new(|_| DragChip {
-        icon: Some(IconName::GitBranch),
+        mark: Some(mark),
         label: drag.name.clone(),
     })
 }
@@ -56,8 +72,12 @@ impl Render for DragChip {
             .shadow_md()
             .text_sm()
             .text_color(theme.popover_foreground)
-            .when_some(self.icon, |chip, icon| {
-                chip.child(Icon::new(icon).xsmall().text_color(theme.muted_foreground))
+            .when_some(self.mark.as_ref(), |chip, mark| {
+                let icon = match mark {
+                    ChipMark::Agent(provider) => crate::icons::agent_mark(*provider),
+                    ChipMark::Branch => Icon::new(IconName::GitBranch),
+                };
+                chip.child(icon.xsmall().text_color(theme.muted_foreground))
             })
             .child(div().min_w_0().truncate().child(self.label.clone()))
     }
@@ -68,56 +88,73 @@ pub(super) struct GroupHeader<'a> {
     pub root: &'a Path,
     /// Its place among the project's groups (element ids).
     pub ix: usize,
-    pub group: &'a WorktreeGroup,
-    /// Its worktrees on screen (completed ones show under Completed).
+    pub group: &'a TreeGroup,
+    /// Its worktrees and conversations on screen (completed worktrees show
+    /// under Completed).
     pub count: usize,
-    /// The most urgent agent signal of its worktrees, shown while folded.
+    /// The most urgent agent signal of what it holds, shown while folded.
     pub signal: Option<Signal>,
     pub first: bool,
     pub last: bool,
 }
 
 impl SuperGitApp {
-    /// A new group in `root`'s tree, holding `worktree` if one is given;
-    /// its name a field at once.
+    /// A new group in `root`'s tree, holding `member` if one is given; its
+    /// name a field at once.
     pub(in crate::app) fn new_group(
         &mut self,
         root: PathBuf,
-        worktree: Option<PathBuf>,
+        member: Option<Member>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = self.change_view(&root, cx, |view| view.add_group(worktree.as_deref()));
+        let id = self.change_view(&root, cx, |view| view.add_group(member.as_ref()));
         // It shows in the unfolded tree.
         self.persisted.projects.set_folded(&root, false);
         self.start_group_rename(root, id, window, cx);
     }
 
-    /// Put a worktree of `root` into group `id`, or into none.
-    pub(in crate::app) fn move_worktree_to_group(
+    /// Put a worktree or a conversation of `root` into group `id`, or into
+    /// none.
+    pub(in crate::app) fn move_to_group(
         &mut self,
         root: &Path,
-        path: &Path,
+        member: &Member,
         id: Option<u64>,
         cx: &mut Context<Self>,
     ) {
-        if self.view_of(root).group_of(path) != id {
-            self.change_view(root, cx, |view| view.move_to_group(path, id));
+        if self.view_of(root).member_group(member) != id {
+            self.change_view(root, cx, |view| view.move_to_group(member, id));
         }
     }
 
-    /// Remove a group; its worktrees stay, in no group.
+    /// Remove a group; its worktrees and conversations stay, in no group.
     pub(in crate::app) fn delete_group(&mut self, root: &Path, id: u64, cx: &mut Context<Self>) {
         if let Some(group) = self.change_view(root, cx, |view| view.delete_group(id)) {
+            let held = match (group.worktrees.is_empty(), group.conversations.is_empty()) {
+                (false, true) => "its worktrees are under the project again",
+                (true, false) => "its conversations are under their worktrees again",
+                _ => "what it held is back in its place",
+            };
             self.flash(
-                format!(
-                    "Deleted the group “{}”: its worktrees are under the project again",
-                    group.name
-                ),
+                format!("Deleted the group “{}”: {held}", group.name),
                 false,
                 cx,
             );
         }
+    }
+
+    /// Fold or unfold the conversations under a worktree's row.
+    pub(super) fn toggle_conversations_fold(
+        &mut self,
+        root: &Path,
+        worktree: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_view(root, cx, |view| {
+            let state = view.worktrees.entry(worktree.to_path_buf()).or_default();
+            state.conversations_folded = !state.conversations_folded;
+        });
     }
 
     pub(in crate::app) fn step_group(
@@ -139,8 +176,8 @@ impl SuperGitApp {
     }
 
     /// The top of a project's tree (its row, the main checkout's
-    /// conversations, the worktrees in no group): a worktree dropped there
-    /// leaves its group.
+    /// conversations, the worktrees in no group): a worktree or a
+    /// conversation dropped there leaves its group.
     pub(super) fn ungroup_drop_target(
         &self,
         section: Stateful<Div>,
@@ -152,18 +189,18 @@ impl SuperGitApp {
         section
             .can_drop(move |value, _, _| {
                 value
-                    .downcast_ref::<DraggedWorktree>()
+                    .downcast_ref::<DraggedMember>()
                     .is_some_and(|drag| drag.root == accepts && drag.group.is_some())
             })
-            .drag_over::<DraggedWorktree>(move |style, _, _, _| style.bg(drop_bg))
-            .on_drop(cx.listener(|this, drag: &DraggedWorktree, _, cx| {
-                this.move_worktree_to_group(&drag.root, &drag.path, None, cx)
+            .drag_over::<DraggedMember>(move |style, _, _, _| style.bg(drop_bg))
+            .on_drop(cx.listener(|this, drag: &DraggedMember, _, cx| {
+                this.move_to_group(&drag.root, &drag.member, None, cx)
             }))
     }
 
-    /// A group: its header, then (unfolded) `rows`, its worktrees and their
-    /// conversations. A worktree dropped anywhere on it joins it; another
-    /// group's header dropped on it takes its place.
+    /// A group: its header, then (unfolded) `rows`, its conversations, its
+    /// worktrees and theirs. A worktree or a conversation dropped anywhere
+    /// on it joins it; another group's header dropped on it takes its place.
     pub(super) fn render_group_section(
         &self,
         header: GroupHeader<'_>,
@@ -177,6 +214,12 @@ impl SuperGitApp {
         let accepts = header.root.to_path_buf();
         let drop_bg = theme.drop_target;
         let drop_root = header.root.to_path_buf();
+        // A folder has no worktrees to drag.
+        let hint = if self.is_folder_project(header.root) {
+            "Drag conversations here"
+        } else {
+            "Drag worktrees or conversations here"
+        };
         let header_row = self.render_group_header(header, theme, cx);
         v_flex()
             .id(("group", id))
@@ -190,14 +233,15 @@ impl SuperGitApp {
                             .items_center()
                             // Where its worktrees' conversations start.
                             .pl(px(Place::Grouped(id).agent_indent()))
+                            .pr(px(ROW_END))
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("Drag worktrees here"),
+                            .child(div().min_w_0().truncate().child(hint)),
                     )
                 })
             })
             .can_drop(move |value, _, _| {
-                if let Some(drag) = value.downcast_ref::<DraggedWorktree>() {
+                if let Some(drag) = value.downcast_ref::<DraggedMember>() {
                     drag.root == accepts && drag.group != Some(id)
                 } else if let Some(drag) = value.downcast_ref::<DraggedGroup>() {
                     drag.root == accepts && drag.id != id
@@ -205,10 +249,10 @@ impl SuperGitApp {
                     false
                 }
             })
-            .drag_over::<DraggedWorktree>(move |style, _, _, _| style.bg(drop_bg))
+            .drag_over::<DraggedMember>(move |style, _, _, _| style.bg(drop_bg))
             .drag_over::<DraggedGroup>(move |style, _, _, _| style.bg(drop_bg))
-            .on_drop(cx.listener(move |this, drag: &DraggedWorktree, _, cx| {
-                this.move_worktree_to_group(&drag.root, &drag.path, Some(id), cx)
+            .on_drop(cx.listener(move |this, drag: &DraggedMember, _, cx| {
+                this.move_to_group(&drag.root, &drag.member, Some(id), cx)
             }))
             .on_drop(cx.listener(move |this, drag: &DraggedGroup, _, cx| {
                 let dragged = drag.id;
@@ -218,8 +262,8 @@ impl SuperGitApp {
     }
 
     /// The group's row: a chevron in the signals' place (as Completed's),
-    /// its name and how many worktrees it holds; folded, the most urgent
-    /// signal of its worktrees at the right. A click folds or unfolds it.
+    /// its name and how many rows it holds; folded, the most urgent signal
+    /// of what it holds at the right. A click folds or unfolds it.
     fn render_group_header(
         &self,
         header: GroupHeader<'_>,
@@ -241,7 +285,7 @@ impl SuperGitApp {
         let field = self.group_rename_field(root, id, cx);
         let renaming = field.is_some();
         let tooltip: SharedString = format!(
-            "{name}\nClick to {} its worktrees; drag it to reorder the groups",
+            "{name}\nClick to {} what it holds; drag it to reorder the groups",
             if folded { "show" } else { "hide" }
         )
         .into();
@@ -270,7 +314,7 @@ impl SuperGitApp {
                         }))
                         .on_drag(drag, |drag, _, _, cx| {
                             cx.new(|_| DragChip {
-                                icon: None,
+                                mark: None,
                                 label: drag.name.clone(),
                             })
                         })

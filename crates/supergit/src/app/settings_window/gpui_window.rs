@@ -28,7 +28,9 @@ impl Page {
     fn about(self) -> &'static str {
         match self {
             Self::General => "Appearance and updates",
-            Self::Agents => "How conversations open, and the prompt agents start with",
+            Self::Agents => {
+                "How conversations open, terminal scrollback, and the prompt agents start with"
+            }
             Self::Notifications => "Sounds and banners when an agent needs you or finishes",
             Self::Diffs => "Diff layout and difftastic",
             Self::Repository => "Worktree cleanup in the open repository",
@@ -66,6 +68,7 @@ pub(crate) fn open(
             return Some(handle);
         }
     }
+    let px = gpui_kit::px; // the window's size, in points: not zoomed
     let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
     let options = WindowOptions {
         focus,
@@ -297,19 +300,37 @@ impl SettingsWindow {
                     Self::with_app(&weak, cx, |app, cx| app.set_agent_view(views[ix], cx));
                 }
             });
+        let vim = crate::chat::vim_enabled(cx);
+        let vim_mode = Switch::new("vim-mode")
+            .checked(vim)
+            .tooltip(if vim {
+                "Type in the message box as in any text field"
+            } else {
+                "Edit messages with vim's keys"
+            })
+            .on_click(|on, _, cx| crate::chat::set_vim_enabled(*on, cx));
         vec![
             group(
                 "Conversations",
-                [row(
-                    "Open conversations as",
-                    Some(
-                        "Terminal runs the agent's own TUI (claude, codex) in SuperGIT's \
-                         colors; Chat is SuperGIT's own view."
-                            .into(),
+                [
+                    row(
+                        "Open conversations as",
+                        Some(
+                            "Terminal runs the agent's own TUI (claude, codex) in SuperGIT's \
+                             colors; Chat is SuperGIT's own view."
+                                .into(),
+                        ),
+                        view_toggle,
+                        &theme,
                     ),
-                    view_toggle,
-                    &theme,
-                )],
+                    row(
+                        "Terminal scrollback",
+                        Some(SCROLLBACK_NOTE.into()),
+                        self.scrollback_picker(cx),
+                        &theme,
+                    ),
+                    row("Vim mode", Some(VIM_MODE_NOTE.into()), vim_mode, &theme),
+                ],
                 None,
                 &theme,
             ),
@@ -489,20 +510,14 @@ impl SettingsWindow {
         let value = current
             .as_deref()
             .map_or_else(|| "None".to_string(), crate::sound::label);
-        // A pop-up button, as macOS draws one: the value and ⌃⌄.
-        Button::new(if needs_you {
-            "sound-approval"
-        } else {
-            "sound-completion"
-        })
-        .small()
-        .outline()
-        .child(
-            h_flex().gap_1().items_center().child(value).child(
-                Icon::new(IconName::ChevronsUpDown)
-                    .xsmall()
-                    .text_color(theme.muted_foreground),
-            ),
+        popup_button(
+            if needs_you {
+                "sound-approval"
+            } else {
+                "sound-completion"
+            },
+            value,
+            &theme,
         )
         .tooltip(if needs_you {
             "Pick the sound for an agent that needs approval or an answer"
@@ -539,6 +554,28 @@ impl SettingsWindow {
             }
             menu
         })
+    }
+
+    /// The scrollback's menu: the sizes offered, and the one in effect.
+    fn scrollback_picker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let view = cx.entity().downgrade();
+        let current = crate::terminal::scrollback(cx);
+        popup_button("terminal-scrollback", scrollback_label(current), cx.theme())
+            .tooltip("How much history each terminal keeps")
+            .dropdown_menu(move |mut menu, _, _| {
+                for lines in scrollback_choices(current) {
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(scrollback_label(lines))
+                            .checked(lines == current)
+                            .on_click(move |_, _, cx| {
+                                crate::terminal::set_scrollback(lines, cx);
+                                let _ = view.update(cx, |_, cx| cx.notify());
+                            }),
+                    );
+                }
+                menu
+            })
     }
 
     fn diffs(&self, app: &Entity<SuperGitApp>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -845,6 +882,17 @@ impl Render for SettingsWindow {
                     ),
             )
     }
+}
+
+/// A pop-up button, as macOS draws one: the value and ⌃⌄.
+fn popup_button(id: &'static str, value: String, theme: &gpui_kit::component::Theme) -> Button {
+    Button::new(id).small().outline().child(
+        h_flex().gap_1().items_center().child(value).child(
+            Icon::new(IconName::ChevronsUpDown)
+                .xsmall()
+                .text_color(theme.muted_foreground),
+        ),
+    )
 }
 
 /// A titled box of rows, lines between them, and a note under it.
