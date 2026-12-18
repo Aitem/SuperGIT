@@ -20,8 +20,9 @@ use gpui_kit::*;
 
 actions!(supergit, [ZoomIn, ZoomOut, ActualSize]);
 
-/// The zooms `cmd-+` / `cmd--` step through, as a browser's.
-const STEPS: [f32; 10] = [0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+/// `cmd-+` / `cmd--` step the zoom by this many percent, within `PERCENTS`.
+const STEP: u32 = 5;
+const PERCENTS: RangeInclusive<u32> = 65..=200;
 
 /// A saved zoom outside this is ignored.
 const SANE: RangeInclusive<f32> = 0.5..=3.0;
@@ -113,6 +114,21 @@ pub fn apply(cx: &mut App) {
     if cx.theme().font_size != size {
         Theme::update(cx, |theme| theme.font_size = size);
     }
+    zoom_code_blocks(cx);
+}
+
+/// Markdown's code blocks (the chat's answers, PR and issue bodies, the
+/// Files plugin's Markdown) take their text size in points, not rems, from
+/// gpui-base's theme (`mono_md`), which every theme change rebuilds from
+/// gpui-kit's unzoomed `mono_font_size`: scale it after each.
+fn zoom_code_blocks(cx: &mut App) {
+    let size = cx.theme().mono_font_size * factor();
+    let now = cx
+        .try_global::<base::Theme>()
+        .map(|theme| theme.tokens.typography.mono_md.size);
+    if now != Some(size) {
+        base::Theme::global_mut(cx).tokens.typography.mono_md.size = size;
+    }
 }
 
 /// Zoom to `zoom`, redraw every window and save it.
@@ -140,15 +156,17 @@ fn set(zoom: f32, cx: &mut App) {
     apply(cx);
 }
 
-/// The step after `now`, up or down; `now` at either end stays.
+/// The step after `now`, up or down: the next multiple of [`STEP`] that
+/// way; `now` at either end (or past it that way) stays.
 fn next(now: f32, up: bool) -> f32 {
-    const NEAR: f32 = 0.001;
-    let found = if up {
-        STEPS.iter().find(|&&step| step > now + NEAR)
+    let percent = (now * 100.).round() as u32;
+    let to = if up {
+        (percent / STEP + 1) * STEP
     } else {
-        STEPS.iter().rev().find(|&&step| step < now - NEAR)
+        percent.div_ceil(STEP).saturating_sub(1) * STEP
     };
-    found.copied().unwrap_or(now)
+    let to = to.clamp(*PERCENTS.start(), *PERCENTS.end()) as f32 / 100.;
+    if up { to.max(now) } else { to.min(now) }
 }
 
 #[cfg(test)]
@@ -156,18 +174,19 @@ mod tests {
     use super::next;
 
     #[test]
-    fn steps_go_through_the_list_and_stop_at_its_ends() {
-        assert_eq!(next(1., true), 1.1);
-        assert_eq!(next(1., false), 0.9);
+    fn steps_go_by_five_percent_and_stop_at_the_ends() {
+        assert_eq!(next(1., true), 1.05);
+        assert_eq!(next(1., false), 0.95);
         assert_eq!(next(2., true), 2.);
-        assert_eq!(next(0.67, false), 0.67);
+        assert_eq!(next(0.65, false), 0.65);
     }
 
     #[test]
     fn a_zoom_between_steps_goes_to_the_nearest_one_that_way() {
-        assert_eq!(next(1.2, true), 1.25);
-        assert_eq!(next(1.2, false), 1.1);
+        assert_eq!(next(1.33, true), 1.35);
+        assert_eq!(next(1.33, false), 1.3);
         assert_eq!(next(2.5, false), 2.);
-        assert_eq!(next(0.6, true), 0.67);
+        assert_eq!(next(2.5, true), 2.5);
+        assert_eq!(next(0.6, true), 0.65);
     }
 }
