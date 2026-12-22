@@ -469,6 +469,9 @@ real (unfocused) window — keep them few, the user may be working.
 `SUPERGIT_DEBUG_FILE=<path>` (screenshot builds, with `SUPERGIT_TAB=files`)
 shows that file of the worktree, its folders open, and
 `SUPERGIT_DEBUG_FILES_SEARCH=<query>` starts the tree's search with it;
+`SUPERGIT_DEBUG_FILE_FIND=<query>` opens the find bar over rendered
+Markdown with that query, `SUPERGIT_DEBUG_FILE_FIND_NEXT=<n>` then makes
+the match `n` steps on current;
 `SUPERGIT_DEBUG_FILE_BLAME=1` shows that file's blame,
 `SUPERGIT_DEBUG_FILE_VERSION=<steps>` its versions that many steps back
 and `SUPERGIT_DEBUG_FILE_VERSIONS_PICKER=1` their picker;
@@ -640,7 +643,12 @@ never commit, push or create worktrees there without asking.
   bar's first button hides the tree, and the file and its bar take the
   width (`files_tree_open`, `files_width`); code read-only in gpui-kit's `Editor` (syntect
   colors via `syntax::language_name`, line numbers, `cmd-f`), Markdown
-  rendered (relative images beside the file) and CSV/TSV as a table
+  rendered (relative images beside the file; `MOD-f` or the bar's find
+  button opens a find bar over it, `app/files/find.rs`: the matches in the
+  rendered text, case ignored, marked through the `TextViewState`'s range
+  highlights, the current one scrolled to with `reveal_range`; Return /
+  Shift-Return step, Escape closes; in code the button opens the editor's
+  own search) and CSV/TSV as a table
   (`app/files/csv.rs`: parsed where the file is read, gpui-component's
   `DataTable`, the first row the header, numbers aligned right; a click
   on a header sorts: ascending, descending, the file's order, worked out

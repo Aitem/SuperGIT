@@ -8,7 +8,7 @@
 //! it opens right of it, as a diff beside its file list (the bar's first
 //! button hides the tree), read-only: code with syntax colors and line
 //! numbers in gpui-kit's `Editor` (selection, `MOD-f` search), Markdown
-//! rendered and CSV as a table (`files/csv.rs`), each with its source a
+//! rendered (`MOD-f` finds in it too: `files/find.rs`) and CSV as a table (`files/csv.rs`), each with its source a
 //! click away. Changed files carry their status
 //! letter, folders that hold changes a dot.
 //!
@@ -29,7 +29,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::text::{TextView, TextViewState};
 use sg_git::{FileKind, WorktreeFile};
 
 use super::tree_menus::{copy_item, item};
@@ -38,9 +38,11 @@ use crate::file_links::{self, Lines};
 use crate::file_tree::Tree;
 
 mod csv;
+mod find;
 mod versions;
 
 pub(crate) use csv::{CopyTableSelection, SelectAllCells, TABLE_KEY_CONTEXT};
+pub(crate) use find::{CloseFindInFile, FindInFile, MARKDOWN_KEY_CONTEXT};
 use gpui_kit::component::table::TableState;
 pub(crate) use versions::{NewerFileVersion, OlderFileVersion, ToggleBlame, ToggleFileVersions};
 
@@ -200,6 +202,12 @@ pub(super) struct Browser {
     query: Option<String>,
     /// What the editor holds: the read it was filled from.
     in_editor: Option<ReadKey>,
+    /// The shown Markdown, rendered: kept here so find can mark its text.
+    markdown: Entity<TextViewState>,
+    /// What `markdown` holds: the read it was given.
+    in_markdown: Option<ReadKey>,
+    /// Find in the rendered Markdown.
+    find: find::Find,
     /// Markdown and CSV show as their source rather than rendered.
     source: bool,
     /// The CSV table on screen and the read it was built from.
@@ -255,6 +263,11 @@ impl Browser {
             }
         });
         let editor = cx.new(|cx| EditorState::new(window, cx).folding(false));
+        let markdown = cx.new(|cx| TextViewState::markdown("", cx));
+        // A parse landed: the matches are searched for again.
+        cx.observe(&markdown, |this, _, cx| this.observe_markdown(cx))
+            .detach();
+        let find = find::Find::new(window, cx);
         let path_selection = gpui_kit::base::TextSelectionHandle::new("", cx);
         let sha_selection = gpui_kit::base::TextSelectionHandle::new("", cx);
         for handle in [&path_selection, &sha_selection] {
@@ -286,6 +299,9 @@ impl Browser {
             goto: None,
             query: None,
             in_editor: None,
+            markdown,
+            in_markdown: None,
+            find,
             source: false,
             table: None,
             wrap: false,
@@ -317,6 +333,8 @@ impl Browser {
         self.shown = None;
         self.read_task = None;
         self.in_editor = None;
+        self.in_markdown = None;
+        self.find.open = false;
         self.goto = None;
         self.query = None;
         self.table = None;
@@ -1156,6 +1174,25 @@ impl SuperGitApp {
         // Always there, so switching Markdown or CSV between rendered and
         // source moves nothing.
         .child({
+            let table = rendered && preview == Some(Preview::Table);
+            let finds = text && !table;
+            let open = finds && rendered && self.browser.find.open;
+            Button::new("file-find")
+                .icon(IconName::Search)
+                .xsmall()
+                .ghost()
+                .disabled(!finds)
+                .selected(open)
+                .tooltip(if table && text {
+                    "A table has no find; show the source to search it".to_string()
+                } else if !finds {
+                    "Only text can be searched".to_string()
+                } else {
+                    format!("Find in the file ({MOD}-f)")
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.find_in_file(window, cx)))
+        })
+        .child({
             let wraps = text && !rendered && !blame;
             Button::new("file-wrap")
                 .icon(IconName::TextWrap)
@@ -1314,21 +1351,7 @@ impl SuperGitApp {
                 } if rendered => self.render_csv_table(&path, id, table.clone(), window, cx),
                 Content::Text { text, .. } if rendered => {
                     let base = absolute.parent().map(Path::to_path_buf).unwrap_or_default();
-                    div()
-                        .size_full()
-                        .px_4()
-                        .py_3()
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("file-markdown-{path}")),
-                                text.clone(),
-                            )
-                            .selectable(true)
-                            .scrollable(true)
-                            .image_source(move |uri| markdown_image(&base, uri))
-                            .size_full(),
-                        )
-                        .into_any_element()
+                    self.render_markdown(&path, id.clone(), text, base, window, cx)
                 }
                 Content::Text { text, language, .. } => {
                     let wrap = self.browser.wrap && !blame;

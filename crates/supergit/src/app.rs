@@ -10,8 +10,9 @@ pub(crate) use drill::BACK_KEYS;
 mod edit;
 mod files;
 pub(crate) use files::{
-    CopyTableSelection, NewerFileVersion, OlderFileVersion, SelectAllCells, TABLE_KEY_CONTEXT,
-    ToggleBlame, ToggleFileVersions, ToggleFiles,
+    CloseFindInFile, CopyTableSelection, FindInFile, MARKDOWN_KEY_CONTEXT, NewerFileVersion,
+    OlderFileVersion, SelectAllCells, TABLE_KEY_CONTEXT, ToggleBlame, ToggleFileVersions,
+    ToggleFiles,
 };
 mod issue_worktree;
 mod issues;

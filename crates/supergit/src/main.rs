@@ -265,6 +265,18 @@ fn main() -> Result<()> {
                 app::SelectAllCells,
                 Some(app::TABLE_KEY_CONTEXT),
             ),
+            // Rendered Markdown in the Files plugin: find in it (the code
+            // view's editor has its own `cmd-f`).
+            KeyBinding::new(
+                shortcut!("f"),
+                app::FindInFile,
+                Some(app::MARKDOWN_KEY_CONTEXT),
+            ),
+            KeyBinding::new(
+                "escape",
+                app::CloseFindInFile,
+                Some(app::MARKDOWN_KEY_CONTEXT),
+            ),
             KeyBinding::new(shortcut!("n"), app::NewClaudeChat, None),
             KeyBinding::new(shortcut!("p"), app::OpenSwitcher, None),
             KeyBinding::new(shortcut!(","), app::OpenSettings, None),
