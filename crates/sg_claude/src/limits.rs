@@ -5,121 +5,28 @@
 //! session, has no tools or MCP servers and reads none of the user's
 //! settings (none of their hooks run), in the temporary directory.
 
-use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
 use sg_agents::limits::{Limit, Limits, Severity};
-
-const INITIALIZE: &str = "usage-initialize";
-const GET_USAGE: &str = "usage-get";
 
 /// Reads the account and its limits with `program` (`claude` from PATH by
 /// default), giving up after `timeout`. Blocks: call it off the UI thread.
 pub fn read(program: Option<PathBuf>, timeout: Duration) -> Result<Limits> {
-    let program = program.unwrap_or_else(|| PathBuf::from("claude"));
-    let cwd = std::env::temp_dir();
-    let mut child = Command::new(&program)
-        .args([
-            "-p",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--no-session-persistence",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--setting-sources",
-            "",
-        ])
-        .current_dir(&cwd)
-        .env("PWD", &cwd)
-        // Not a session of the Claude Code SuperGIT may run under.
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("cannot start `{}`", program.display()))?;
-    let answers = ask(&mut child, timeout);
-    // The CLI waits for turns until its stdin closes: done with it.
-    let _ = child.kill();
-    let _ = child.wait();
-    let (initialize, usage) = answers?;
-    Ok(parse(&initialize, &usage))
-}
-
-/// Sends both requests (stdin stays open: the CLI quits on its end before
-/// answering) and waits for their answers.
-fn ask(child: &mut std::process::Child, timeout: Duration) -> Result<(Value, Value)> {
-    let mut stdin = child.stdin.take().context("no stdin")?;
-    for (id, request) in [
-        (INITIALIZE, json!({ "subtype": "initialize" })),
-        (
-            GET_USAGE,
+    let [initialize, usage] = crate::query::ask(
+        program,
+        &std::env::temp_dir(),
+        &["--setting-sources", ""],
+        [
+            json!({ "subtype": "initialize" }),
             json!({ "subtype": "get_usage", "skip_behaviors": true }),
-        ),
-    ] {
-        let line = json!({ "type": "control_request", "request_id": id, "request": request });
-        writeln!(stdin, "{line}")?;
-    }
-    stdin.flush()?;
-    let stdout = child.stdout.take().context("no stdout")?;
-    let (tx, lines) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("claude-usage".into())
-        .spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if let Ok(v) = serde_json::from_str::<Value>(&line)
-                    && tx.send(v).is_err()
-                {
-                    return;
-                }
-            }
-        })?;
-    let deadline = Instant::now() + timeout;
-    let (mut initialize, mut usage) = (None, None);
-    while initialize.is_none() || usage.is_none() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let v = match lines.recv_timeout(left) {
-            Ok(v) => v,
-            Err(RecvTimeoutError::Timeout) => bail!("Claude Code did not say its limits in time"),
-            Err(RecvTimeoutError::Disconnected) => {
-                bail!("Claude Code quit before it said its limits")
-            }
-        };
-        let Some(response) = v
-            .get("response")
-            .filter(|_| v.get("type").and_then(Value::as_str) == Some("control_response"))
-        else {
-            continue;
-        };
-        let slot = match response.get("request_id").and_then(Value::as_str) {
-            Some(INITIALIZE) => &mut initialize,
-            Some(GET_USAGE) => &mut usage,
-            _ => continue,
-        };
-        if response.get("subtype").and_then(Value::as_str) == Some("error") {
-            let error = response
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("an error");
-            bail!("Claude Code could not say its limits: {error}");
-        }
-        *slot = Some(response.get("response").cloned().unwrap_or(Value::Null));
-    }
-    Ok((
-        initialize.unwrap_or(Value::Null),
-        usage.unwrap_or(Value::Null),
-    ))
+        ],
+        timeout,
+    )
+    .context("Claude Code did not say its limits")?;
+    Ok(parse(&initialize, &usage))
 }
 
 /// The answers to `initialize` and `get_usage`. Rows scoped to one model

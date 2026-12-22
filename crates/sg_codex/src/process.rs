@@ -751,17 +751,8 @@ const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 const HISTORY_PAGE: u64 = 50;
 const HISTORY_PAGES: usize = 20;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Model {
-    pub id: String,
-    pub label: String,
-    pub efforts: Vec<String>,
-    pub default_effort: Option<String>,
-    pub is_default: bool,
-}
-
 /// Read the configured provider's catalog without starting a thread.
-pub fn list_models(cwd: &Path) -> Result<Vec<Model>> {
+pub fn list_models(cwd: &Path) -> Result<Vec<sg_agents::models::Model>> {
     let program = install::locate()?.program;
     let mut client = Client::start(&program, cwd)?;
     client.call("initialize", initialize_params(false))?;
@@ -779,12 +770,13 @@ pub fn list_models(cwd: &Path) -> Result<Vec<Model>> {
             .context("Missing Codex model catalog")?;
         models.extend(page.iter().filter_map(|model| {
             let id = model.get("model")?.as_str()?.to_string();
-            Some(Model {
+            Some(sg_agents::models::Model {
                 label: model
                     .get("displayName")
                     .and_then(Value::as_str)
                     .unwrap_or(&id)
                     .to_string(),
+                resolved: id.clone(),
                 id,
                 efforts: model
                     .get("supportedReasoningEfforts")
@@ -801,6 +793,7 @@ pub fn list_models(cwd: &Path) -> Result<Vec<Model>> {
                     .get("isDefault")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                older: false,
             })
         }));
         let next = result.get("nextCursor").filter(|value| !value.is_null());

@@ -235,3 +235,19 @@ fn reads_the_limits_with_real_claude() {
     println!("{limits:#?} in {:?}", started.elapsed());
     assert!(limits.email.is_some(), "signed in with an account");
 }
+
+/// The models a session can use (`initialize`): no model call, costs nothing.
+#[test]
+#[ignore]
+fn lists_the_models_with_real_claude() {
+    let started = std::time::Instant::now();
+    let models = sg_claude::models::list(
+        None,
+        &std::env::temp_dir(),
+        std::time::Duration::from_secs(20),
+    )
+    .expect("claude lists its models");
+    println!("{models:#?} in {:?}", started.elapsed());
+    assert!(models.iter().any(|model| !model.older));
+    assert!(models.iter().all(|model| !model.resolved.is_empty()));
+}
