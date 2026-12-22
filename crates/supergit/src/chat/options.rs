@@ -1,11 +1,24 @@
 use super::*;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use sg_agents::models::Model;
+
+/// How long Claude Code may take to list its models (it takes ~0.3 s).
+const MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// Claude's aliases and effort levels: the choices while its own list is
+/// loading or could not be read.
+const CLAUDE_ALIASES: [(&str, &str); 4] = [
+    ("opus", "Opus"),
+    ("fable", "Fable"),
+    ("sonnet", "Sonnet"),
+    ("haiku", "Haiku"),
+];
+const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Default)]
 pub(super) struct AgentOptions {
     pub(super) model: Option<String>,
     pub(super) effort: Option<String>,
-    catalog: Option<Result<Vec<sg_codex::Model>, String>>,
+    catalog: Option<Result<Vec<Model>, String>>,
     catalog_task: Option<Task<()>>,
     /// Codex remembers overrides after a turn. Restore its original defaults
     /// when a choice is cleared, without disturbing a newly opened thread.
@@ -14,23 +27,62 @@ pub(super) struct AgentOptions {
 }
 
 impl AgentOptions {
-    fn codex_models(&self) -> &[sg_codex::Model] {
+    fn models(&self) -> &[Model] {
         self.catalog
             .as_ref()
             .and_then(|catalog| catalog.as_ref().ok())
             .map_or(&[], Vec::as_slice)
     }
 
-    fn codex_model(&self, reported: Option<&str>) -> Option<&sg_codex::Model> {
-        let selected = self.model.as_deref().or(reported);
-        self.codex_models()
-            .iter()
-            .find(|model| Some(model.id.as_str()) == selected)
-            .or_else(|| self.codex_models().iter().find(|model| model.is_default))
+    fn default_model(&self) -> Option<&Model> {
+        self.models().iter().find(|model| model.is_default)
+    }
+
+    /// The chosen model, else the one the session reports, if listed.
+    fn listed_model(&self, reported: Option<&str>) -> Option<&Model> {
+        self.models().iter().find(|model| match &self.model {
+            Some(chosen) => model.id == *chosen,
+            None => Some(model.resolved.as_str()) == reported,
+        })
+    }
+
+    fn model_or_default(&self, reported: Option<&str>) -> Option<&Model> {
+        self.listed_model(reported).or_else(|| self.default_model())
+    }
+
+    /// Claude's model as the composer names it. Before the first turn no
+    /// model is named: the user's settings may pick another than the
+    /// catalog's default.
+    fn claude_label(&self, reported: Option<&str>) -> String {
+        if let Some(model) = self.listed_model(reported) {
+            return model.label.clone();
+        }
+        match (&self.model, reported) {
+            (Some(chosen), _) => CLAUDE_ALIASES
+                .iter()
+                .find(|(alias, _)| alias == chosen)
+                .map_or_else(|| model_name(chosen), |(_, label)| (*label).to_string()),
+            (None, Some(reported)) => model_name(reported),
+            (None, None) => "Default model".to_string(),
+        }
+    }
+
+    /// The effort levels Claude's model takes: none for a model without
+    /// them, all while the model is not known.
+    fn claude_efforts(&self, reported: Option<&str>) -> Vec<String> {
+        let known = self.listed_model(reported).or_else(|| {
+            (self.model.is_none() && reported.is_none())
+                .then(|| self.default_model())
+                .flatten()
+        });
+        known.map_or_else(
+            || CLAUDE_EFFORTS.map(str::to_string).to_vec(),
+            |model| model.efforts.clone(),
+        )
     }
 
     pub(super) fn codex_turn(&self, reported: Option<&str>) -> sg_codex::TurnOptions {
-        let default = self.codex_models().iter().find(|model| model.is_default);
+        let default = self.default_model();
         let model = self.model.clone().or_else(|| {
             self.apply_model
                 .then(|| default.map(|model| model.id.clone()))
@@ -40,7 +92,7 @@ impl AgentOptions {
             let model = if self.model.is_none() && self.apply_model {
                 default
             } else {
-                self.codex_model(reported)
+                self.model_or_default(reported)
             };
             model
                 .filter(|_| self.apply_effort)
@@ -52,20 +104,22 @@ impl AgentOptions {
 
 impl ChatSession {
     pub(super) fn load_models(&mut self, cx: &mut Context<Self>) {
-        if self.provider() != Provider::Codex
-            || self.options.catalog.is_some()
-            || self.options.catalog_task.is_some()
-        {
+        if self.options.catalog.is_some() || self.options.catalog_task.is_some() {
             return;
         }
+        let provider = self.provider();
         let cwd = self.cwd.clone();
         self.options.catalog_task = Some(cx.spawn(async move |this, cx| {
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        sg_codex::list_models(&cwd).map_err(|error| format!("{error:#}"))
-                    })
-                    .await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match provider {
+                        Provider::Claude => sg_claude::models::list(None, &cwd, MODELS_TIMEOUT),
+                        Provider::Codex => sg_codex::list_models(&cwd),
+                    }
+                    .map_err(|error| format!("{error:#}"))
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.options.catalog = Some(result);
                 this.options.catalog_task = None;
@@ -103,47 +157,43 @@ impl ChatSession {
         let codex = self.provider() == Provider::Codex;
         let busy = self.convo.status.is_busy();
         let current = self.options.model.clone();
+        let reported = self.convo.model.as_deref();
         let mut models = vec![(None, "Default".to_string())];
-        if codex {
+        let mut older = Vec::new();
+        for model in self.options.models() {
+            let list = if model.older { &mut older } else { &mut models };
+            list.push((Some(model.id.clone()), model.label.clone()));
+        }
+        if !codex && self.options.models().is_empty() {
             models.extend(
-                self.options
-                    .codex_models()
-                    .iter()
-                    .map(|model| (Some(model.id.clone()), model.label.clone())),
-            );
-        } else {
-            models.extend(
-                [
-                    ("sonnet", "Sonnet"),
-                    ("opus", "Opus"),
-                    ("haiku", "Haiku"),
-                    ("fable", "Fable"),
-                ]
-                .map(|(model, label)| (Some(model.to_string()), label.to_string())),
+                CLAUDE_ALIASES.map(|(model, label)| (Some(model.to_string()), label.to_string())),
             );
         }
-        let model = if codex && current.is_none() && self.options.apply_model {
-            self.options
-                .codex_models()
+        let (active_model, choices) = if codex {
+            let model = if current.is_none() && self.options.apply_model {
+                self.options.default_model()
+            } else {
+                self.options.model_or_default(reported)
+            };
+            let label = self
+                .options
+                .models()
                 .iter()
-                .find(|model| model.is_default)
+                .find(|model| Some(&model.id) == current.as_ref())
+                .map(|model| model.label.clone())
+                .or_else(|| current.clone())
+                .or_else(|| model.map(|model| model.label.clone()))
+                .or_else(|| reported.map(model_name))
+                .unwrap_or_else(|| "Default model".to_string());
+            (
+                label,
+                model.map_or_else(Vec::new, |model| model.efforts.clone()),
+            )
         } else {
-            self.options.codex_model(self.convo.model.as_deref())
-        };
-        let active_model = models
-            .iter()
-            .find(|(model, _)| model.is_some() && model == &current)
-            .map(|(_, label)| label.clone())
-            .or_else(|| current.clone())
-            .or_else(|| model.map(|model| model.label.clone()))
-            .or_else(|| self.convo.model.as_deref().map(model_name))
-            .unwrap_or_else(|| "Default model".to_string());
-        let choices = if codex {
-            model.map_or_else(Vec::new, |model| model.efforts.clone())
-        } else {
-            ["low", "medium", "high", "xhigh", "max"]
-                .map(str::to_string)
-                .to_vec()
+            (
+                self.options.claude_label(reported),
+                self.options.claude_efforts(reported),
+            )
         };
         let mut efforts = vec![(None, "Default".to_string())];
         efforts.extend(choices.into_iter().map(|effort| {
@@ -160,6 +210,7 @@ impl ChatSession {
             .and_then(|result| result.as_ref().err())
             .cloned();
         let loading = self.options.catalog_task.is_some();
+        let agent = if codex { "Codex" } else { "Claude" };
         let theme = cx.theme().clone();
         let parts = std::iter::once(div().text_color(theme.foreground).child(active_model)).chain(
             active_effort.map(|effort| div().text_color(theme.muted_foreground).child(effort)),
@@ -172,35 +223,33 @@ impl ChatSession {
                     .clone()
                     .unwrap_or_else(|| "Model and effort for the next turn".to_string())
             })
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, window, cx| {
                 menu = menu.label("Model");
                 if loading {
-                    menu = menu.item(PopupMenuItem::new("Loading Codex models…").disabled(true));
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Loading {agent} models…")).disabled(true),
+                    );
                 }
                 if failure.is_some() {
                     let owner = owner.clone();
-                    menu = menu.item(PopupMenuItem::new("Retry loading Codex models").on_click(
-                        move |_, _, cx| {
-                            let _ = owner.update(cx, |this, cx| {
-                                this.options.catalog = None;
-                                this.load_models(cx);
-                                cx.notify();
-                            });
-                        },
-                    ));
-                }
-                for (id, label) in &models {
-                    let owner = owner.clone();
-                    let value = id.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(label.clone())
-                            .checked(id == &current)
-                            .on_click(move |_, _, cx| {
+                        PopupMenuItem::new(format!("Retry loading {agent} models")).on_click(
+                            move |_, _, cx| {
                                 let _ = owner.update(cx, |this, cx| {
-                                    this.change_option(true, value.clone(), cx)
+                                    this.options.catalog = None;
+                                    this.load_models(cx);
+                                    cx.notify();
                                 });
-                            }),
+                            },
+                        ),
                     );
+                }
+                menu = model_items(menu, &models, &current, &owner);
+                if !older.is_empty() {
+                    let (older, current, owner) = (older.clone(), current.clone(), owner.clone());
+                    menu = menu.submenu("Older models", window, cx, move |menu, _, _| {
+                        model_items(menu, &older, &current, &owner)
+                    });
                 }
                 if efforts.len() > 1 {
                     menu = menu.separator().label("Effort");
@@ -280,6 +329,27 @@ impl ChatSession {
             }
         }
     }
+}
+
+/// Adds a row per model, the chosen one checked; a click picks it.
+fn model_items(
+    menu: PopupMenu,
+    models: &[(Option<String>, String)],
+    current: &Option<String>,
+    owner: &WeakEntity<ChatSession>,
+) -> PopupMenu {
+    models.iter().fold(menu, |menu, (id, label)| {
+        let owner = owner.clone();
+        let value = id.clone();
+        menu.item(
+            PopupMenuItem::new(label.clone())
+                .checked(id == current)
+                .on_click(move |_, _, cx| {
+                    let _ =
+                        owner.update(cx, |this, cx| this.change_option(true, value.clone(), cx));
+                }),
+        )
+    })
 }
 
 /// A setting as a dropdown's trigger (the composer's, Settings' sounds):
@@ -403,7 +473,56 @@ fn effort_name(effort: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{effort_name, model_name};
+    use super::{AgentOptions, CLAUDE_EFFORTS, Model, effort_name, model_name};
+
+    fn claude(chosen: Option<&str>) -> AgentOptions {
+        let model = |id: &str, resolved: &str, label: &str, efforts: &[&str]| Model {
+            id: id.into(),
+            resolved: resolved.into(),
+            label: label.into(),
+            efforts: efforts.iter().map(|effort| effort.to_string()).collect(),
+            default_effort: None,
+            is_default: id == "opus",
+            older: id != "opus",
+        };
+        AgentOptions {
+            model: chosen.map(str::to_string),
+            catalog: Some(Ok(vec![
+                model("opus", "claude-opus-5-6", "Opus 5.6", &["low", "max"]),
+                model("claude-haiku-4-5", "claude-haiku-4-5", "Haiku 4.5", &[]),
+            ])),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn claudes_model_is_the_chosen_one_else_the_one_it_reports() {
+        let old = Some("claude-opus-5-5");
+        assert_eq!(claude(Some("opus")).claude_label(old), "Opus 5.6");
+        assert_eq!(
+            claude(None).claude_label(Some("claude-opus-5-6")),
+            "Opus 5.6"
+        );
+        // Not listed: never the default's name in its place.
+        assert_eq!(claude(None).claude_label(old), "Opus 5.5");
+        assert_eq!(claude(Some("sonnet")).claude_label(old), "Sonnet");
+        assert_eq!(claude(None).claude_label(None), "Default model");
+    }
+
+    #[test]
+    fn claudes_efforts_follow_the_model() {
+        assert_eq!(claude(Some("opus")).claude_efforts(None), ["low", "max"]);
+        assert!(
+            claude(Some("claude-haiku-4-5"))
+                .claude_efforts(None)
+                .is_empty()
+        );
+        assert_eq!(claude(None).claude_efforts(None), ["low", "max"]);
+        assert_eq!(
+            claude(None).claude_efforts(Some("claude-opus-5-5")),
+            CLAUDE_EFFORTS
+        );
+    }
 
     #[test]
     fn claude_models_read_as_names() {

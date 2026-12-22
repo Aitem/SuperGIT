@@ -13,12 +13,15 @@
 //! (`sg_agents::chat`), [`tools`] summarizes Claude's tool calls and
 //! [`questions`] turns `AskUserQuestion` into a question form; [`summary`]
 //! asks Haiku for a sentence on what a turn did (notifications); [`limits`]
-//! reads the signed-in account and its plan's limits.
+//! reads the signed-in account and its plan's limits, [`models`] the models
+//! it can use.
 #![forbid(unsafe_code)]
 
 pub mod conversation;
 pub mod limits;
+pub mod models;
 pub mod process;
+mod query;
 pub mod questions;
 pub mod summary;
 pub mod tools;

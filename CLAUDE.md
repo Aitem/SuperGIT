@@ -128,6 +128,13 @@ Same protocol as the Agent SDKs and the VS Code extension:
   aborted_tools`): `conversation::was_stopped` → `interrupt_turn`, a notice,
   not a failed turn. Other failures: `result`, `errors[]` (minus
   `[ede_diagnostic]`), then the reason codes in words.
+- Models: the composer's menu lists what the CLI does (`sg_claude::models`:
+  a short-lived `claude -p` in the chat's cwd asked `initialize`, ~0.3 s, no
+  model call; the user's settings count, as `availableModels` narrows the
+  list, their hooks are off). Rows are `sg_agents::models::Model`, shared
+  with Codex's `model/list`; `overflow` rows go under Older models, effort
+  levels follow the model. A choice is `--model` / `--effort` on the next
+  start: changing it stops the idle process, the next message resumes.
 - Permission suggestions: `addRules` names the rule (`ruleContent`, often
   narrower than the tool) and where it is saved (`destination`: `session`,
   `localSettings`, `projectSettings`, `userSettings`); the button says both.
