@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -39,6 +40,16 @@ use crate::pty::Size;
 /// ([`Terminal::compress_step`]): 100,000 lines of code take ~10 MB
 /// instead of 100–170 MB (120–200 columns).
 pub const DEFAULT_SCROLLBACK: usize = 100_000;
+
+/// What the terminal answers XTVERSION with: the release this build is, as
+/// the app reports it (`updates::running_version`), else Cargo.toml's
+/// version.
+static XTVERSION: LazyLock<String> = LazyLock::new(|| {
+    let version = option_env!("SUPERGIT_VERSION")
+        .filter(|version| !version.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    format!("SuperGIT {version}")
+});
 
 /// Changes whenever the scrollback changes shape (new lines, a viewport
 /// scroll, a resize, trimming): a host compresses once it has held a while.
@@ -432,7 +443,7 @@ impl Terminal {
                     tertiary: TertiaryDeviceAttributes { unit_id: 0 },
                 })
             })?
-            .on_xtversion(|_| Some(concat!("SuperGIT ", env!("CARGO_PKG_VERSION"))))?
+            .on_xtversion(|_| Some(XTVERSION.as_str()))?
             // Only the root record (empty id): the program itself.
             .on_program_status(move |_, report| {
                 if !report.id().is_empty() {

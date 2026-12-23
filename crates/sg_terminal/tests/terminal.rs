@@ -61,10 +61,17 @@ fn queries_get_replies_and_theme_colors_apply() {
         ..Colors::default()
     };
     let mut term = Terminal::new(SIZE, &colors).unwrap();
-    // Primary device attributes, and "dark or light?".
-    let effects = term.feed(b"\x1b[c\x1b[?996n");
+    // Primary device attributes, the terminal's version, and "dark or light?".
+    let effects = term.feed(b"\x1b[c\x1b[>q\x1b[?996n");
     let reply = String::from_utf8(effects.reply).unwrap();
     assert!(reply.starts_with("\x1b[?62;22c"), "{reply:?}");
+    let version = option_env!("SUPERGIT_VERSION")
+        .filter(|version| !version.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    assert!(
+        reply.contains(&format!("\x1bP>|SuperGIT {version}\x1b\\")),
+        "{reply:?}"
+    );
     assert!(reply.ends_with("\x1b[?997;2n"), "{reply:?}");
     let screen = term.screen().unwrap();
     assert_eq!(screen.background, colors.background);
