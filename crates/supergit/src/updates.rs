@@ -74,14 +74,19 @@ pub fn check() -> anyhow::Result<Release> {
     Ok(latest)
 }
 
-/// The version this build reports. Screenshot builds take
-/// `SUPERGIT_DEBUG_UPDATE=<version>` instead, to show an available update.
+/// The version this build reports: `SUPERGIT_VERSION` as it was built (the
+/// release workflow and the build scripts set it, `scripts/version.sh`),
+/// else Cargo.toml's. Screenshot builds take `SUPERGIT_DEBUG_UPDATE=<version>`
+/// instead, to show an available update.
 pub fn running_version() -> String {
     #[cfg(feature = "screenshot")]
     if let Some(version) = debug_version() {
         return version;
     }
-    env!("CARGO_PKG_VERSION").to_string()
+    option_env!("SUPERGIT_VERSION")
+        .filter(|version| !version.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string()
 }
 
 /// Screenshot builds: `SUPERGIT_DEBUG_UPDATE=<version>` pretends to run

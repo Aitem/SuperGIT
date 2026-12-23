@@ -1,20 +1,70 @@
 name: Release binaries
 
+# Every merge to main is released: the next patch after the newest release
+# (`scripts/version.sh`; a higher version in Cargo.toml wins, for minor and
+# major bumps). Only the head of main is released: a run whose commit main
+# has moved past publishes nothing, the newer commit's run does. Run by hand
+# on main it releases main's head if that is not released yet; on another
+# branch it is a dry run that builds and tests but publishes nothing.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# One release at a time. GitHub keeps one pending run per group: a newer
+# push replaces a pending one, and its release takes that commit in too.
 concurrency:
-  group: release-binaries-${{ github.ref }}
+  group: release-binaries
   cancel-in-progress: false
 
 jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # Every commit and tag: scripts/version.sh describes HEAD.
+          fetch-depth: 0
+      - name: Pick the version
+        id: version
+        env:
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          version=$(scripts/version.sh)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$REF" != refs/heads/main ]]; then
+            echo "::notice::Dry run of $version on $REF: built and tested, not published"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif git tag --points-at HEAD --list 'v*' | grep -q .; then
+            echo "::notice::$SHA is released already ($version)"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$(git ls-remote origin refs/heads/main | cut -f1)" != "$SHA" ]]; then
+            echo "::notice::main has moved past $SHA: its own run releases it"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Releasing $SHA as v$version"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.platform }}
+    needs: version
+    if: needs.version.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +79,8 @@ jobs:
     timeout-minutes: 45
     env:
       PLATFORM: ${{ matrix.platform }}
+      # The version the app reports (updates::running_version).
+      SUPERGIT_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,6 +90,7 @@ jobs:
       # libghostty-vt (crates/sg_terminal) builds with Zig; its version is
       # pinned in .github/actions/setup-zig/zig.sh.
       - uses: ./.github/actions/setup-zig
+      # Saved from main, so every release after the first starts warm.
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.platform }}
@@ -45,7 +98,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             libasound2-dev libfontconfig1-dev libssl-dev libwayland-dev             libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev             libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libfontconfig1-dev libssl-dev libwayland-dev \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev pkg-config
       - name: Build and package macOS app
         if: runner.os == 'macOS'
         run: |
@@ -53,6 +109,8 @@ jobs:
           app=target/release/bundle.noindex/SuperGIT.app
           codesign --verify --strict "$app"
           plutil -lint "$app/Contents/Info.plist"
+          shown=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+          [[ "$shown" == "$SUPERGIT_VERSION" ]] || { echo "Info.plist says $shown, not $SUPERGIT_VERSION" >&2; exit 1; }
           "$app/Contents/MacOS/supergit" --help
           mkdir -p dist
           ditto -c -k --sequesterRsrc --keepParent "$app" "dist/supergit-${PLATFORM}.zip"
@@ -70,10 +128,43 @@ jobs:
           path: dist/supergit-*
           if-no-files-found: error
 
+  # A merged PR was checked on its own, not together with the PRs merged
+  # beside it: the tests run once more on what is released (on Linux, where
+  # runners are plentiful; CI runs them on macOS).
+  test:
+    name: Test linux-x86_64
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      # As in CI: no debuginfo, a smaller and faster build.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: rustup toolchain install && rustc --version
+      - uses: ./.github/actions/setup-zig
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-test-linux-x86_64
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libfontconfig1-dev libssl-dev libwayland-dev \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+      # Live tests against the real `claude` CLI are #[ignore]d and stay off.
+      - name: Test
+        run: cargo test --workspace --locked
+
   publish:
     name: Publish GitHub release
-    needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [version, build, test]
+    if: needs.version.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -89,11 +180,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          TAG: v${{ needs.version.outputs.version }}
         run: |
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "Expected a version tag such as v1.2.3 or v1.2.3-rc.1" >&2
-            exit 1
+          # Checked again: main may have moved on while this built (the newer
+          # commit's run releases it), or this is a re-run of an old run.
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          if [[ "$head" != "$SHA" ]]; then
+            echo "::notice::main is at $head now, not $SHA: its own run releases it"
+            exit 0
           fi
           packages=(
             supergit-macos-arm64.zip
@@ -101,8 +196,7 @@ jobs:
             supergit-linux-arm64.tar.gz
           )
           sha256sum "${packages[@]}" > SHA256SUMS
-          flags=(--verify-tag --generate-notes --title "$TAG")
-          if [[ "$TAG" == *-* ]]; then
-            flags+=(--prerelease)
-          fi
-          gh release create "$TAG" "${flags[@]}" "${packages[@]}" SHA256SUMS
+          # Creates the tag on this commit (a tag made with this token starts
+          # no other workflow).
+          gh release create "$TAG" --target "$SHA" --title "$TAG" \
+            --generate-notes "${packages[@]}" SHA256SUMS
