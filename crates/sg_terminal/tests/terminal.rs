@@ -209,6 +209,8 @@ fn a_child_on_a_pty() {
     })
     .unwrap();
     let mut term = Terminal::new(SIZE, &Colors::default()).unwrap();
+    // Until the events end: output may trail the exit notice, and the
+    // reader stops only at the PTY's end (EOF, or EIO on Linux).
     let code = futures::executor::block_on(async {
         let mut code = None;
         while let Some(event) = events.next().await {
@@ -216,18 +218,11 @@ fn a_child_on_a_pty() {
                 PtyEvent::Output(bytes) => {
                     term.feed(&bytes);
                 }
-                PtyEvent::Exited(c) => {
-                    code = c;
-                    break;
-                }
+                PtyEvent::Exited(c) => code = c,
             }
         }
         code
     });
-    // Output may trail the exit notice: drain what is left.
-    while let Ok(PtyEvent::Output(bytes)) = events.try_recv() {
-        term.feed(&bytes);
-    }
     drop(pty);
     assert_eq!(code, Some(0));
     let screen = term.screen().unwrap();
