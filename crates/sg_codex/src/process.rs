@@ -718,7 +718,11 @@ pub(crate) fn initialize_params(experimental_api: bool) -> Value {
         "clientInfo": {
             "name": "supergit",
             "title": "SuperGIT",
-            "version": env!("CARGO_PKG_VERSION"),
+            // The release this build is, as the app reports it
+            // (`updates::running_version`), else Cargo.toml's version.
+            "version": option_env!("SUPERGIT_VERSION")
+                .filter(|version| !version.is_empty())
+                .unwrap_or(env!("CARGO_PKG_VERSION")),
         },
         "capabilities": { "experimentalApi": experimental_api, "requestAttestation": false },
     })

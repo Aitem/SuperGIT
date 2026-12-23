@@ -338,7 +338,7 @@ fn write_plugin() -> anyhow::Result<PathBuf> {
         &plugin.join(".claude-plugin/plugin.json"),
         &json!({
             "name": PLUGIN,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": crate::updates::running_version(),
             "description": "SuperGIT's colors for Claude Code in its embedded terminal",
             "license": "MIT",
         }),
