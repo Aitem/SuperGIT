@@ -395,6 +395,18 @@ CI (`.github/workflows/ci.yml`, on PRs and pushes to `main`, `macos-latest`):
 All builds use `--locked`: commit `Cargo.lock` changes. The `CI ok` job
 aggregates the rest — the one check to require for merges.
 
+Releases (`.github/workflows/release.yml`): every merge to `main` is
+released as the next patch after the newest `vX.Y.Z` tag
+(`scripts/version.sh`; a higher version in `Cargo.toml` wins: bump it in a
+PR for a minor or major release, nothing else bumps it). The packages are
+built with `SUPERGIT_VERSION` set to it (what `updates::running_version`
+reports; `bundle-macos.sh` and `install-linux.sh` run `version.sh` too, so
+a local build of a commit says what that commit's release says), the tests
+run once more on Linux, and publishing creates the tag. Only the head of
+`main` is released: a run main has moved past, or a re-run of an old one,
+publishes nothing. By hand on another branch (`gh workflow run release.yml
+--ref <branch>`) it is a dry run.
+
 ### Rust workflow for agents
 
 - **Iterate per crate.** `cargo check -p sg_git` / `cargo test -p sg_git` take
@@ -438,8 +450,9 @@ remote branch.
 Update checks (`updates.rs`, `app/update_check.rs`): the latest release of
 `Aitem/SuperGIT` (`sg_github::latest_release`: `gh api`, else `curl` against
 the public API) at startup and then at most every 12 hours, restarts
-included (`updates.json` in the support dir); a newer tag than
-`CARGO_PKG_VERSION` shows a status bar button whose menu installs it, saves
+included (`updates.json` in the support dir); a newer tag than the running
+version (`updates::running_version`: `SUPERGIT_VERSION` as built, else
+`CARGO_PKG_VERSION`) shows a status bar button whose menu installs it, saves
 it to Downloads or opens its release page. SuperGIT ▸ Check for Updates…
 checks at once. `updates/install.rs` downloads this platform's package with
 `curl` (no quarantine flag, so the ad-hoc signed app opens), checks it

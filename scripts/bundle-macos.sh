@@ -15,9 +15,12 @@ cd "$(dirname "$0")/.."
 install=0
 [[ "${1:-}" == "--install" ]] && install=1
 
+# The version the app reports (the update check compares it with the latest
+# release): the release workflow's, else this checkout's.
+version=${SUPERGIT_VERSION:-$(scripts/version.sh)}
+export SUPERGIT_VERSION=$version
 cargo build --release --locked -p supergit
 
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 build=$(git rev-list --count HEAD 2>/dev/null || echo 1)
 sha=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
 

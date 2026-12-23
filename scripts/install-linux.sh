@@ -26,6 +26,9 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   exit 0
 fi
 
+# The version the app reports (the update check compares it with the latest
+# release): the release workflow's, else this checkout's.
+export SUPERGIT_VERSION=${SUPERGIT_VERSION:-$(scripts/version.sh)}
 cargo build --release --locked -p supergit
 
 mkdir -p "$(dirname "$bin")" "$(dirname "$desktop")"
