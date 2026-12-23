@@ -3,7 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "tests")]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{TryRecvError, UnboundedReceiver};
@@ -52,6 +52,15 @@ case "$link" in
   *) echo '{"id":"PL1","title":"Focus","_type":"playlist","entries":[{"_type":"url","ie_key":"Youtube","id":"a","url":"https://www.youtube.com/watch?v=a","title":"A","duration":61}]}' ;;
 esac
 "#;
+
+/// These tests take turns. On Linux a script cannot start while any process
+/// has it open for writing (ETXTBSY), and a child another test forks holds a
+/// copy of every descriptor until its exec, a script being written included.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct Fake {
     dir: PathBuf,
@@ -118,6 +127,7 @@ fn wait_for(path: &Path) {
 
 #[test]
 fn the_player_drives_mpv_over_its_stdin_socket() {
+    let _serial = serial();
     let fake = Fake::new("player");
     let mpv = fake.script("mpv", FAKE_MPV);
     let (player, mut events) = Player::start(&Options {
@@ -185,6 +195,7 @@ fn the_player_drives_mpv_over_its_stdin_socket() {
 
 #[test]
 fn mpv_quits_when_the_connection_closes() {
+    let _serial = serial();
     // Without a `quit` command: only the closed socket tells mpv.
     let fake = Fake::new("closing");
     let script = FAKE_MPV.replace(r#"*'"quit"'*) exit 0 ;;"#, "");
@@ -201,6 +212,7 @@ fn mpv_quits_when_the_connection_closes() {
 
 #[test]
 fn a_missing_mpv_is_an_error() {
+    let _serial = serial();
     let started = Player::start(&Options {
         mpv: "/nonexistent/mpv".into(),
         ytdlp: None,
@@ -211,6 +223,7 @@ fn a_missing_mpv_is_an_error() {
 
 #[test]
 fn yt_dlp_lists_tracks_or_says_why_not() {
+    let _serial = serial();
     let fake = Fake::new("ytdlp");
     let ytdlp = fake.script("yt-dlp", FAKE_YTDLP);
     let listing = playlist::expand(
@@ -235,6 +248,7 @@ fn yt_dlp_lists_tracks_or_says_why_not() {
 
 #[test]
 fn links_expand_side_by_side() {
+    let _serial = serial();
     let fake = Fake::new("all");
     let ytdlp = fake.script("yt-dlp", FAKE_YTDLP);
     let results = Arc::new(Mutex::new(Vec::new()));
